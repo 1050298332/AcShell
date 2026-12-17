@@ -1,0 +1,56 @@
+[package]
+name = "acshell"
+version = "0.1.0"
+description = "AcShell · 艾壳终端 —— 国产 SSH / SFTP 终端工作台"
+authors = ["Aclles"]
+license = "MIT"
+repository = "https://github.com/1050298332/AcShell"
+homepage = "https://github.com/1050298332/AcShell"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "acshell_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-clipboard-manager = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process"] }
+anyhow = "1"
+portable-pty = "0.9"
+# 纯 Rust 实现，无 OpenSSL / libssh2 依赖，便于交叉编译到信创平台
+russh = "0.66"
+russh-sftp = "4"
+base64 = "0.22"
+# ~/.ssh/config 与 ~/.Xauthority 的定位
+dirs = "7"
+# VNC：本地 WebSocket ↔ TCP 桥，给 noVNC 用
+tokio-tungstenite = "0.28"
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+# 本地凭据库：AES-256-GCM 加密保存登录密码
+aes-gcm = "0.10"
+# 底部状态栏资源监视：CPU / 内存 / 网络（纯 Rust，三端通用）
+sysinfo = { version = "0.33", default-features = false, features = ["system", "network"] }
+# 文件快捷操作：压缩包创建 / 解压、SHA-256 校验
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1"
+sha2 = "0.11"
+
+# 文件权限与属主：Unix 下查询用户名 / 组名（UID / GID）
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
