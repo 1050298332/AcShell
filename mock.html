@@ -1,0 +1,1163 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>AcShell · UI 预览（mock IPC）</title>
+    <style>
+      html, body, #root { height: 100%; margin: 0; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      // 仅用于开发期 UI 预览：模拟 Tauri IPC，不参与正式打包。
+      (() => {
+        const callbacks = new Map();
+        let nextCb = 1;
+        let nextEvent = 1;
+        const eventHandlers = new Map(); // eventId -> {event, cbId}
+
+        const b64 = (bytes) => {
+          let s = "";
+          for (const b of bytes) s += String.fromCharCode(b);
+          return btoa(s);
+        };
+        const enc = new TextEncoder();
+
+        function emit(event, payload) {
+          for (const { event: ev, cbId } of eventHandlers.values()) {
+            if (ev !== event) continue;
+            const entry = callbacks.get(cbId);
+            if (entry) entry.cb({ event, id: 0, payload });
+          }
+        }
+
+        const now = Math.floor(Date.now() / 1000);
+        const sessions = [
+          {
+            id: "s1", name: "生产环境 Web-01", kind: "ssh", host: "192.0.2.10",
+            port: 22, user: "deploy", auth: "key",
+            keyPath: "/Users/mock/.ssh/id_ed25519", group: "生产环境",
+            color: "#5aa9ff", remoteDir: "", shell: "", lastUsed: now,
+            jumpId: "", x11: false,
+            forwards: [
+              { id: "f1", kind: "local", bindAddr: "127.0.0.1", bindPort: 13306,
+                destHost: "192.0.2.20", destPort: 3306, autoStart: true },
+              { id: "f2", kind: "dynamic", bindAddr: "127.0.0.1", bindPort: 1080,
+                destHost: "", destPort: 0, autoStart: false },
+            ],
+          },
+          {
+            id: "s2", name: "数据库主库", kind: "ssh", host: "192.0.2.20",
+            port: 2222, user: "dba", auth: "key",
+            keyPath: "/Users/mock/.ssh/id_ed25519", group: "生产环境",
+            color: "#ffb454", remoteDir: "", shell: "", lastUsed: now - 100,
+            jumpId: "", x11: false, forwards: [],
+          },
+          {
+            id: "s3", name: "测试机", kind: "ssh", host: "198.51.100.30",
+            port: 22, user: "deploy", auth: "key",
+            keyPath: "/Users/mock/.ssh/id_ed25519", group: "测试环境",
+            color: "#b39ddb", remoteDir: "", shell: "", lastUsed: now - 5000,
+            jumpId: "", x11: false, forwards: [],
+          },
+          {
+            id: "s4", name: "本机终端", kind: "local", host: "", port: 22,
+            user: "", auth: "password", keyPath: "", group: "",
+            color: "#7fe08c", remoteDir: "", shell: "", lastUsed: now - 9000,
+            jumpId: "", x11: false, forwards: [],
+          },
+          {
+            id: "s5", name: "会议室大屏", kind: "vnc", host: "198.51.100.40",
+            port: 5900, user: "", auth: "password", keyPath: "", group: "测试环境",
+            color: "#c792ea", remoteDir: "", shell: "", lastUsed: now - 12000,
+            jumpId: "", x11: false, forwards: [],
+          },
+          {
+            id: "s6", name: "财务 Windows 主机", kind: "rdp", host: "203.0.113.50",
+            port: 3389, user: "Administrator", auth: "password", keyPath: "", group: "测试环境",
+            color: "#ffb454", remoteDir: "", shell: "", lastUsed: now - 15000,
+            jumpId: "", x11: false, forwards: [],
+          },
+          {
+            id: "s7", name: "Windows 本机（CMD）", kind: "local", host: "", port: 22,
+            user: "", auth: "password", keyPath: "", group: "",
+            color: "#5aa9ff", remoteDir: "", shell: "C:\\Windows\\system32\\cmd.exe",
+            lastUsed: now - 16000, jumpId: "", x11: false, forwards: [],
+          },
+          {
+            id: "s8", name: "Windows 本机（PowerShell）", kind: "local", host: "", port: 22,
+            user: "", auth: "password", keyPath: "", group: "",
+            color: "#b39ddb", remoteDir: "", shell: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+            lastUsed: now - 17000, jumpId: "", x11: false, forwards: [],
+          },
+        ];
+
+        // 预览用的假加密凭据库（真实后端使用 AES-256-GCM 写入 credentials.enc）
+        const secrets = new Map();
+        window.__mockSecrets = secrets;
+
+        const FS = {
+          "/home/deploy": [
+            { name: "app", isDir: true, size: 4096 },
+            { name: "logs", isDir: true, size: 4096 },
+            { name: "backups", isDir: true, size: 4096 },
+            { name: ".ssh", isDir: true, size: 4096 },
+            { name: "deploy.sh", size: 2481 },
+            { name: "docker-compose.yml", size: 1204 },
+            { name: "nginx.conf", size: 3821 },
+            { name: "README.md", size: 812 },
+          ],
+          "/home/deploy/app": [
+            { name: "src", isDir: true, size: 4096 },
+            { name: "package.json", size: 812 },
+            { name: "server.js", size: 6240 },
+          ],
+          "/home/deploy/app/src": [
+            { name: "index.js", size: 2048 },
+            { name: "routes.js", size: 4196 },
+          ],
+          "/home/deploy/logs": [
+            { name: "access.log", size: 220200 },
+            { name: "error.log", size: 18420 },
+          ],
+          "/home/deploy/backups": [
+            { name: "app-2026-12-10.tar.gz", size: 1048576 },
+            { name: "db-dump.zip", size: 409600 },
+          ],
+          "/home/deploy/.ssh": [
+            { name: "authorized_keys", size: 742 },
+          ],
+        };
+
+        // 本机终端文件面板的预览目录
+        const LOCAL_FS = {
+          "/Users/mock": [
+            { name: "Desktop", isDir: true, size: 0 },
+            { name: "Documents", isDir: true, size: 0 },
+            { name: "Downloads", isDir: true, size: 0 },
+            { name: "projects", isDir: true, size: 0 },
+            { name: "deploy.sh", size: 2481 },
+            { name: "notes.md", size: 1024 },
+          ],
+          "/Users/mock/Desktop": [
+            { name: "screenshot.png", size: 248832 },
+            { name: "todo.txt", size: 386 },
+          ],
+          "/Users/mock/Documents": [
+            { name: "财务", isDir: true, size: 0 },
+            { name: "product-plan.md", size: 4820 },
+          ],
+          "/Users/mock/Documents/财务": [
+            { name: "2026-Q4.xlsx", size: 18240 },
+          ],
+          "/Users/mock/Downloads": [
+            { name: "release-v1.2.tar.gz", size: 12582912 },
+            { name: "installer.dmg", size: 83886080 },
+          ],
+          "/Users/mock/projects": [
+            { name: "acshell", isDir: true, size: 0 },
+          ],
+          "/Users/mock/projects/acshell": [
+            { name: "src", isDir: true, size: 0 },
+            { name: "package.json", size: 1280 },
+            { name: "README.md", size: 6420 },
+          ],
+          "/Users/mock/projects/acshell/src": [
+            { name: "App.tsx", size: 32480 },
+            { name: "main.tsx", size: 512 },
+          ],
+        };
+
+        // 预览用的文本文件内容（内置文本编辑器读写用）
+        const LOCAL_TEXT = {
+          "/Users/mock/deploy.sh": "#!/usr/bin/env bash\nset -euo pipefail\n\n# AcShell 预览用示例脚本\necho \"Deploying to production...\"\n",
+          "/Users/mock/notes.md": "# 本周待办\n\n- 完成文件右键快捷操作\n- 验证 SFTP 压缩 / 解压\n- 更新 README\n",
+          "/Users/mock/Desktop/todo.txt": "1. 备份数据库\n2. 检查日志\n3. 发布新版本\n",
+          "/Users/mock/Documents/product-plan.md": "# 产品规划\n\n## 目标\n打造国产化多协议终端工作台。\n",
+          "/Users/mock/projects/acshell/package.json": "{\n  \"name\": \"acshell\",\n  \"version\": \"0.1.1\",\n  \"private\": true\n}\n",
+          "/Users/mock/projects/acshell/README.md": "# AcShell · 艾壳终端\n\nSSH / VNC / RDP / 本机终端 / SFTP / 本机文件。\n",
+          "/Users/mock/projects/acshell/src/main.tsx": "import React from \"react\";\nimport { createRoot } from \"react-dom/client\";\n\ncreateRoot(document.getElementById(\"root\")!).render(<App />);\n",
+        };
+        const REMOTE_TEXT = {
+          "/home/deploy/deploy.sh": "#!/usr/bin/env bash\nset -euo pipefail\necho \"deploy\"\n",
+          "/home/deploy/docker-compose.yml": "services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"80:80\"\n",
+          "/home/deploy/nginx.conf": "server {\n    listen 80;\n    server_name example.com;\n}\n",
+          "/home/deploy/README.md": "# web-01\n\n生产环境 Web 服务器。\n",
+          "/home/deploy/app/package.json": "{ \"name\": \"web-app\", \"version\": \"1.2.0\" }\n",
+          "/home/deploy/app/server.js": "const http = require(\"http\");\nhttp.createServer((req, res) => res.end(\"ok\")).listen(8080);\n",
+          "/home/deploy/app/src/index.js": "import { start } from \"./routes.js\";\nstart();\n",
+          "/home/deploy/app/src/routes.js": "export function start() {\n  console.log(\"routes ready\");\n}\n",
+          "/home/deploy/logs/access.log": "203.0.113.5 - - [17/Dec/2026] \"GET / HTTP/1.1\" 200 512\n",
+          "/home/deploy/logs/error.log": "",
+          "/home/deploy/.ssh/authorized_keys": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAImockkey deploy@laptop\n",
+        };
+
+        // ---- 预览用的内存文件系统小工具（真实后端由 Rust 实现） ----
+        const tParent = (raw) => {
+          const t = String(raw || "").trim().replace(/\/+$/, "");
+          const i = t.lastIndexOf("/");
+          if (i < 0) return t;
+          return i === 0 ? "/" : t.slice(0, i);
+        };
+        const tBase = (raw) => {
+          const t = String(raw || "").trim().replace(/\/+$/, "");
+          return t.slice(t.lastIndexOf("/") + 1);
+        };
+        const tJoin = (dir, name) =>
+          dir === "/" ? "/" + name : String(dir).replace(/\/+$/, "") + "/" + name;
+        const tFind = (tree, raw) => {
+          const dir = tParent(raw);
+          const name = tBase(raw);
+          const list = tree[dir];
+          return list ? list.find((e) => e.name === name) : undefined;
+        };
+        const tUnique = (tree, dir, name) => {
+          const list = tree[dir] || [];
+          if (!list.some((e) => e.name === name)) return name;
+          const dot = name.lastIndexOf(".");
+          const stem = dot > 0 ? name.slice(0, dot) : name;
+          const ext = dot > 0 ? name.slice(dot) : "";
+          for (let i = 1; i < 1000; i++) {
+            const cand = `${stem} (${i})${ext}`;
+            if (!list.some((e) => e.name === cand)) return cand;
+          }
+          return `${stem}-copy${ext}`;
+        };
+        const tMoveKeys = (tree, from, to) => {
+          if (tree[from] !== undefined) {
+            tree[to] = tree[from];
+            delete tree[from];
+          }
+          for (const e of tree[to] || []) {
+            if (e.isDir) tMoveKeys(tree, tJoin(from, e.name), tJoin(to, e.name));
+          }
+        };
+        const tRemoveTree = (tree, raw) => {
+          const dir = tParent(raw);
+          const name = tBase(raw);
+          if (tree[dir]) tree[dir] = tree[dir].filter((e) => e.name !== name);
+          for (const k of Object.keys(tree)) {
+            if (k === raw || k.startsWith(raw + "/")) delete tree[k];
+          }
+        };
+        const tCloneTree = (tree, from, to) => {
+          tree[to] = (tree[from] || []).map((e) => ({ ...e }));
+          for (const e of tree[to]) {
+            if (e.isDir) tCloneTree(tree, tJoin(from, e.name), tJoin(to, e.name));
+          }
+        };
+        const tCopy = (tree, src, destDir, forcedName) => {
+          const raw = String(src).replace(/\/+$/, "");
+          const ent = tFind(tree, raw);
+          if (!ent) throw new Error(`源文件不存在：${src}`);
+          if (ent.isDir) {
+            const prefix = raw + "/";
+            if (destDir === raw || String(destDir).startsWith(prefix)) {
+              throw new Error(`不能把文件夹复制到它自身内部：${src}`);
+            }
+          }
+          const newName = forcedName || tUnique(tree, destDir, tBase(raw));
+          const target = tJoin(destDir, newName);
+          if (!tree[destDir]) tree[destDir] = [];
+          tree[destDir].push({ ...ent, name: newName });
+          if (ent.isDir) tCloneTree(tree, raw, target);
+          return target;
+        };
+        const tRename = (tree, from, toDir, newName) => {
+          const raw = String(from).replace(/\/+$/, "");
+          const ent = tFind(tree, raw);
+          if (!ent) throw new Error(`源文件不存在：${from}`);
+          const target = tJoin(toDir, newName);
+          tree[tParent(raw)] = tree[tParent(raw)].filter((e) => e !== ent);
+          if (!tree[toDir]) tree[toDir] = [];
+          tree[toDir].push({ ...ent, name: newName });
+          if (ent.isDir) tMoveKeys(tree, raw, target);
+          return target;
+        };
+        const tMove = (tree, src, destDir) => {
+          const raw = String(src).replace(/\/+$/, "");
+          const ent = tFind(tree, raw);
+          if (!ent) throw new Error(`源文件不存在：${src}`);
+          if (tParent(raw) === destDir) return null;
+          const newName = tUnique(tree, destDir, tBase(raw));
+          return tRename(tree, raw, destDir, newName);
+        };
+        const tCompress = (tree, src, dest) => {
+          const raw = String(src).replace(/\/+$/, "");
+          const ent = tFind(tree, raw);
+          if (!ent) throw new Error(`路径不存在：${src}`);
+          const dir = tParent(raw);
+          const base = tBase(raw);
+          const stem = ent.isDir
+            ? base
+            : base.lastIndexOf(".") > 0
+              ? base.slice(0, base.lastIndexOf("."))
+              : base;
+          let target;
+          if (dest) {
+            target = String(dest);
+            if (!/\.[^/.]+$/.test(tBase(target))) target += ".zip";
+          } else {
+            target = tJoin(dir, tUnique(tree, dir, `${stem}.zip`));
+          }
+          if (!tree[dir]) tree[dir] = [];
+          tree[dir].push({ name: tBase(target), size: 2048 });
+          return target;
+        };
+        const tExtract = (tree, archive, dest) => {
+          const raw = String(archive).replace(/\/+$/, "");
+          const name = tBase(raw);
+          const parent = tParent(raw);
+          const stem = name.replace(/\.(tar\.gz|tgz|tar|zip|gz)$/i, "") || "archive";
+          const intoDir = !!dest;
+          const destDir = dest || tJoin(parent, tUnique(tree, parent, stem));
+          if (!intoDir) {
+            if (!tree[parent]) tree[parent] = [];
+            tree[parent].push({ name: tBase(destDir), isDir: true, size: 0 });
+            tree[destDir] = [
+              { name: "README.txt", size: 128 },
+              { name: "src", isDir: true, size: 0 },
+            ];
+            tree[tJoin(destDir, "src")] = [{ name: "main.txt", size: 42 }];
+          } else {
+            if (!tree[destDir]) tree[destDir] = [];
+            for (const e of [
+              { name: `${stem}.txt`, size: 128 },
+              { name: "extracted", isDir: true, size: 0 },
+            ]) {
+              const uname = tUnique(tree, destDir, e.name);
+              tree[destDir].push({ ...e, name: uname });
+            }
+          }
+          return destDir;
+        };
+        const mockSha = (text) => {
+          const h = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+          ];
+          for (let i = 0; i < text.length; i++) {
+            const c = text.charCodeAt(i);
+            for (let j = 0; j < 8; j++) {
+              h[j] = Math.imul(h[j] ^ c, 16777619) >>> 0;
+              h[j] = ((h[j] << (j + 3)) | (h[j] >>> (29 - j))) >>> 0;
+            }
+          }
+          return h.map((x) => x.toString(16).padStart(8, "0")).join("");
+        };
+        const tMoveMapKeys = (map, from, to) => {
+          for (const k of Object.keys(map)) {
+            if (k === from || k.startsWith(from + "/")) {
+              map[to + k.slice(from.length)] = map[k];
+              delete map[k];
+            }
+          }
+        };
+        const tCopyMapKeys = (map, from, to) => {
+          for (const k of Object.keys(map)) {
+            if (k === from || k.startsWith(from + "/")) {
+              map[to + k.slice(from.length)] = map[k];
+            }
+          }
+        };
+        const tRemoveMapKeys = (map, raw) => {
+          for (const k of Object.keys(map)) {
+            if (k === raw || k.startsWith(raw + "/")) delete map[k];
+          }
+        };
+        // ---- 预览用的权限与所有者模拟 ----
+        const MOCK_ACCOUNTS = {
+          users: [
+            { name: "root", id: 0 },
+            { name: "www-data", id: 33 },
+            { name: "nginx", id: 101 },
+            { name: "mock", id: 501 },
+            { name: "deploy", id: 1000 },
+          ],
+          groups: [
+            { name: "root", id: 0 },
+            { name: "staff", id: 20 },
+            { name: "www-data", id: 33 },
+            { name: "nginx", id: 101 },
+            { name: "mock", id: 501 },
+            { name: "deploy", id: 1000 },
+          ],
+        };
+        const mockEnsureMeta = (ent, remote) => {
+          if (ent.mode === undefined) {
+            const exec = !ent.isDir && /\.(sh|run)$/i.test(ent.name);
+            ent.mode = ent.isDir || exec ? 0o755 : 0o644;
+          }
+          if (ent.uid === undefined) {
+            if (remote) {
+              ent.uid = 1000;
+              ent.gid = 1000;
+              ent.owner = "deploy";
+              ent.group = "deploy";
+            } else {
+              ent.uid = 501;
+              ent.gid = 20;
+              ent.owner = "mock";
+              ent.group = "staff";
+            }
+          }
+          if (ent.owner === undefined) ent.owner = remote ? "deploy" : "mock";
+          if (ent.group === undefined) ent.group = remote ? "deploy" : "staff";
+          return ent;
+        };
+        const mockMeta = (ent, remote) => {
+          mockEnsureMeta(ent, remote);
+          return {
+            mode: ent.mode,
+            uid: ent.uid,
+            gid: ent.gid,
+            owner: ent.owner,
+            group: ent.group,
+            size: ent.isDir ? 0 : ent.size || 0,
+            modified: now - 3600,
+            isDir: !!ent.isDir,
+            isLink: false,
+            unix: true,
+          };
+        };
+        const tApplyMeta = (tree, raw, remote, recursive, fn) => {
+          const ent = tFind(tree, raw);
+          if (!ent) throw new Error(`路径不存在：${raw}`);
+          mockEnsureMeta(ent, remote);
+          fn(ent);
+          if (recursive && ent.isDir) {
+            for (const child of tree[raw] || []) {
+              tApplyMeta(tree, tJoin(raw, child.name), remote, true, fn);
+            }
+          }
+        };
+        const mockResolveAccount = (list, raw, kind) => {
+          const t = String(raw || "").trim();
+          if (!t) throw new Error(kind === "user" ? "所有者不能为空" : "所属组不能为空");
+          if (/^\d+$/.test(t)) return { name: t, id: Number(t) };
+          const hit = list.find((a) => a.name === t);
+          if (!hit) {
+            throw new Error(
+              kind === "user" ? `找不到用户：${t}` : `找不到用户组：${t}`,
+            );
+          }
+          return hit;
+        };
+        window.__mockFS = { FS, LOCAL_FS, LOCAL_TEXT, REMOTE_TEXT, MOCK_ACCOUNTS };
+
+        const banner = [
+          "\x1b[1;32mWelcome to Ubuntu 22.04.4 LTS (GNU/Linux 5.15.0-105-generic x86_64)\x1b[0m",
+          "",
+          " * Documentation:  https://help.ubuntu.com",
+          " * Management:     https://landscape.canonical.com",
+          " * Support:        https://ubuntu.com/pro",
+          "",
+          "  System information as of 2026-12-13",
+          "",
+          "  System load:  0.08              Processes:             128",
+          "  Usage of /:   41.2% of 98.3GB   Users logged in:       1",
+          "  Memory usage: 23%               IPv4 address for eth0: 192.0.2.10",
+          "  Swap usage:   0%",
+          "",
+          "Last login: Sat Dec 12 21:04:17 2026 from 203.0.113.5",
+          "",
+        ].join("\r\n");
+
+        const lsOut =
+          "\x1b[36mdeploy@web-01\x1b[0m:\x1b[34m~\x1b[0m$ ls -la\r\n" +
+          "total 36\r\n" +
+          "drwxr-x---  6 deploy deploy 4096 Dec 13 09:12 \x1b[34m.\x1b[0m\r\n" +
+          "drwxr-xr-x  3 root   root   4096 Nov 28 14:02 \x1b[34m..\x1b[0m\r\n" +
+          "drwxr-xr-x  5 deploy deploy 4096 Dec 12 22:31 \x1b[34mapp\x1b[0m\r\n" +
+          "drwxr-xr-x  2 deploy deploy 4096 Dec 13 03:00 \x1b[34mbackups\x1b[0m\r\n" +
+          "-rwxr-xr-x  1 deploy deploy 2481 Dec 10 10:18 \x1b[32mdeploy.sh\x1b[0m\r\n" +
+          "-rw-r--r--  1 deploy deploy 1204 Dec 10 10:18 docker-compose.yml\r\n" +
+          "drwxr-xr-x  3 deploy deploy 4096 Dec 13 08:55 \x1b[34mlogs\x1b[0m\r\n" +
+          "-rw-r--r--  1 deploy deploy 3821 Dec 11 16:20 nginx.conf\r\n" +
+          "-rw-r--r--  1 deploy deploy  812 Dec 10 10:18 README.md\r\n" +
+          "\x1b[36mdeploy@web-01\x1b[0m:\x1b[34m~\x1b[0m$ ";
+
+        // 开发期钩子：手动触发后端事件，便于验证「已断开 / 重连」等状态
+        window.__mockEmit = emit;
+
+        // @tauri-apps/api 的 listen() 在 unlisten 时会调用这个内部钩子；
+        // 浏览器预览里补上，避免切换/关闭标签时抛 unregisterListener 未定义。
+        window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+          unregisterListener(_event, id) {
+            callbacks.delete(id);
+          },
+        };
+
+        window.__TAURI_INTERNALS__ = {
+          metadata: {
+            currentWindow: { label: "main" },
+            currentWebview: { label: "main", windowLabel: "main" },
+          },
+          transformCallback(cb, once) {
+            const id = nextCb++;
+            callbacks.set(id, { cb, once });
+            return id;
+          },
+          unregisterCallback(id) {
+            callbacks.delete(id);
+          },
+          convertFileSrc: (p) => p,
+          async invoke(cmd, args) {
+            switch (cmd) {
+              case "plugin:event|listen": {
+                const id = nextEvent++;
+                eventHandlers.set(id, { event: args.event, cbId: args.handler });
+                return id;
+              }
+              case "plugin:event|unlisten": {
+                eventHandlers.delete(args.eventId);
+                return null;
+              }
+              case "sessions_all":
+                return sessions;
+              case "session_save": {
+                const s = args.session;
+                const idx = sessions.findIndex((x) => x.id === s.id);
+                if (idx >= 0) {
+                  const prevOrder = sessions[idx].order;
+                  sessions[idx] = { ...sessions[idx], ...s, order: s.order || prevOrder };
+                } else {
+                  const maxOrder = Math.max(0, ...sessions.map((x) => x.order || 0));
+                  sessions.push({ ...s, order: s.order || maxOrder + 1 });
+                }
+                return sessions.map((x) => ({ ...x }));
+              }
+              case "session_delete":
+                return sessions;
+              case "sessions_reorder": {
+                (args.ids || []).forEach((id, i) => {
+                  const s = sessions.find((x) => x.id === id);
+                  if (s) s.order = i + 1;
+                });
+                return sessions.map((x) => ({ ...x }));
+              }
+              case "sessions_export": {
+                window.__mockExported = sessions.map((x) => ({ ...x }));
+                window.__mockExportPath = args.path;
+                return sessions.length;
+              }
+              case "sessions_import": {
+                const incoming = window.__mockImportSessions || [];
+                let imported = 0;
+                let skipped = 0;
+                for (const s of incoming) {
+                  if (!s.id || sessions.some((x) => x.id === s.id)) {
+                    skipped++;
+                    continue;
+                  }
+                  sessions.push(s);
+                  imported++;
+                }
+                return {
+                  sessions: sessions.map((x) => ({ ...x })),
+                  imported,
+                  skipped,
+                };
+              }
+              case "secret_get":
+                return secrets.get(args.sessionId) || null;
+              case "secret_save":
+                secrets.set(args.sessionId, {
+                  password: args.password,
+                  username: args.username ?? null,
+                });
+                return null;
+              case "secret_delete":
+                secrets.delete(args.sessionId);
+                return null;
+              case "client_stats": {
+                const t = Date.now() / 1000;
+                return {
+                  processCpu: Math.max(0.2, 3.4 + Math.sin(t / 1.7) * 2.2 + (window.__mockBusy ? 24 : 0)),
+                  processMemMb: 86 + Math.round(Math.sin(t / 4) * 5),
+                  systemCpu: 14.5 + Math.sin(t / 2.3) * 5,
+                  systemMemUsedMb: 9216 + Math.round(Math.sin(t / 5) * 120),
+                  systemMemTotalMb: 16384,
+                  netRxBps: Math.max(0, 2400 + Math.sin(t * 1.3) * 1900 + (window.__mockNetBurst || 0)),
+                  netTxBps: Math.max(0, 780 + Math.cos(t * 1.1) * 600),
+                };
+              }
+              case "server_time": {
+                const kind = (window.__mockTermKinds || {})[args.termId] || "local";
+                if (kind === "ssh") {
+                  return {
+                    epochMs: Date.now() + (window.__mockServerSkewMs || 0),
+                    zone: window.__mockServerZone || "CST",
+                    utcOffsetMinutes:
+                      window.__mockServerOffset == null ? 480 : window.__mockServerOffset,
+                    remote: true,
+                  };
+                }
+                return {
+                  epochMs: Date.now(),
+                  zone: "",
+                  utcOffsetMinutes: null,
+                  remote: false,
+                };
+              }
+              case "shell_commands": {
+                const flavor = args.flavor || "posix";
+                const kind = (window.__mockTermKinds || {})[args.termId] || "local";
+                const lists = {
+                  posix: [
+                    "7z", "ab", "apache2ctl", "awk", "bash", "bat", "bzip2", "cargo", "clang",
+                    "convert", "curl", "dig", "docker", "duf", "exa", "fd", "ffmpeg", "fzf",
+                    "git", "go", "grep", "helm", "htop", "ip", "jq", "kubectl", "lazydocker",
+                    "make", "mosh", "nmap", "node", "npm", "nvim", "openssl", "pg_dump", "pip3",
+                    "podman", "psql", "rclone", "redis-cli", "rg", "rsync", "screen", "socat",
+                    "sqlite3", "ssh", "sshfs", "strace", "tcpdump", "tmux", "tree", "unzip",
+                    "vim", "wget", "yarn", "yq", "zstd",
+                  ],
+                  cmd: [
+                    "7z", "bitsadmin", "choco", "curl", "docker", "dotnet", "ffmpeg", "git",
+                    "helm", "kubectl", "makecab", "node", "npm", "pip", "plink", "pscp",
+                    "python", "robocopy", "rsync", "schtasks", "scoop", "ssh", "ssh-keygen",
+                    "tar", "tftp", "w32tm", "wevtutil", "winget", "wsl", "zip",
+                  ],
+                  powershell: [
+                    "Add-LocalGroupMember", "Connect-ExchangeOnline", "Get-ADUser", "Get-ChildItem",
+                    "Get-Disk", "Get-LocalUser", "Get-Module", "Get-NetAdapter", "Get-PSDrive",
+                    "Get-PSSession", "Get-SmbShare", "Import-Csv", "Install-Module",
+                    "Invoke-RestMethod", "New-LocalUser", "New-PSSession", "Register-ScheduledTask",
+                    "Resolve-DnsName", "Start-BitsTransfer", "Start-Job", "Test-NetConnection",
+                    "Test-Path", "Unblock-File", "Update-Help", "Winget",
+                  ],
+                };
+                return {
+                  flavor,
+                  source: kind === "ssh" ? "remote" : "local",
+                  commands: lists[flavor] || lists.posix,
+                  truncated: false,
+                  error: null,
+                };
+              }
+              case "known_hosts_all":
+                return [
+                  ["192.0.2.10:22", "SHA256:q3Vb8mS0kP4nW1xZ9tR7yL2cD6hJ5fG8aB4eN0uI3oQ"],
+                  ["192.0.2.20:2222", "SHA256:7cH1nP9xK2mR5tY8vB3dF6gJ0sL4aW7eQ1zX9oU2iE"],
+                ];
+              case "known_hosts_forget":
+                return null;
+              case "ssh_config_import":
+                return { sessions, imported: 2, skipped: 1 };
+              case "forward_list":
+                return [];
+              case "forward_start": {
+                const f = args.forward;
+                return { forward: f, running: true, boundPort: f.bindPort || 54321 };
+              }
+              case "forward_stop":
+                return null;
+              case "vnc_start":
+                // 预览时可以把 __mockVncPort 指向一个本地 WebSocket RFB 服务
+                return { wsPort: window.__mockVncPort || 5999 };
+              case "vnc_stop":
+                return null;
+              case "rdp_start":
+                // 预览：先启动 `acshell-rdp --mock --listen 5998 --token devtoken`
+                return {
+                  wsPort: window.__mockRdpPort || 5998,
+                  token: window.__mockRdpToken || "devtoken",
+                };
+              case "rdp_stop":
+                return null;
+              case "terminal_open": {
+                if (window.__mockFail) {
+                  throw new Error(
+                    "连接 192.0.2.20:2222 失败：Connection refused (os error 61)",
+                  );
+                }
+                const termId = args.termId;
+                window.__lastTermId = termId;
+                const sess = sessions.find((s) => s.id === args.sessionId);
+                window.__mockTermKinds = window.__mockTermKinds || {};
+                window.__mockTermKinds[termId] = sess ? sess.kind : "local";
+                const shellPath = sess && sess.kind === "local" ? sess.shell || "" : "";
+                const lower = shellPath.toLowerCase();
+                const isCmd = /(^|[\\/])cmd(\.exe)?$/.test(lower);
+                const isPs = lower.includes("pwsh") || lower.includes("powershell");
+                const winBanner = isCmd
+                  ? "Microsoft Windows [版本 10.0.26100.2314]\r\n(c) Microsoft Corporation。保留所有权利。\r\n\r\nC:\\Users\\mock>"
+                  : isPs
+                    ? "\x1b[36mPowerShell 7.5.4\x1b[0m\r\nPS C:\\Users\\mock>"
+                    : banner;
+                setTimeout(() => {
+                  emit("term://data", { termId, data: b64(enc.encode(winBanner)) });
+                  if (!isCmd && !isPs) {
+                    setTimeout(() => {
+                      emit("term://data", { termId, data: b64(enc.encode(lsOut)) });
+                    }, 700);
+                  }
+                }, 320);
+                return {
+                  hostKey: sess && sess.kind === "ssh"
+                    ? "SHA256:q3Vb8mS0kP4nW1xZ9tR7yL2cD6hJ5fG8aB4eN0uI3oQ"
+                    : null,
+                  hostKeyNew: false,
+                  home: sess && sess.kind === "ssh" ? "/home/deploy" : null,
+                  shell: sess && sess.kind === "local" ? shellPath || "/bin/zsh" : null,
+                };
+              }
+              case "terminal_write": {
+                const bytes = Uint8Array.from(atob(args.data), (c) => c.charCodeAt(0));
+                emit("term://data", { termId: args.termId, data: b64(bytes) });
+                return null;
+              }
+              case "terminal_resize":
+              case "terminal_close":
+                return null;
+              case "sftp_list": {
+                const p = String(args.path || ".").replace(/\/+$/, "") || "/";
+                const list = FS[p];
+                if (!list) throw new Error(`无法读取远端目录：${args.path}`);
+                return list.map((e) => ({
+                  name: e.name,
+                  path: tJoin(p, e.name),
+                  isDir: !!e.isDir,
+                  isLink: !!e.isLink,
+                  size: e.size || 0,
+                  modified: now - 3600,
+                }));
+              }
+              case "sftp_home":
+                return "/home/deploy";
+              case "sftp_download":
+              case "sftp_upload": {
+                const id = args.id || `mock_${Date.now()}`;
+                const cancelled = (window.__mockCancelled =
+                  window.__mockCancelled || new Set());
+                window.__mockTransfers = window.__mockTransfers || {};
+                window.__mockTransfers[id] = args;
+                window.__mockResume = window.__mockResume || {};
+                const kind = cmd === "sftp_upload" ? "upload" : "download";
+                const src = kind === "upload" ? args.local : args.remote;
+                const name = String(src || "").split(/[\\/]/).pop() || src;
+                const total =
+                  kind === "upload"
+                    ? String(name).endsWith("dir") || String(name).includes("folder")
+                      ? 2_400_000
+                      : 600_000
+                    : String(name).includes("logs")
+                      ? 1_500_000
+                      : 3_000_000;
+                const resumeKey =
+                  kind === "upload"
+                    ? `${args.termId}|up|${args.local}|${args.remoteDir}`
+                    : `${args.termId}|down|${args.remote}|${args.local}`;
+                const saved = window.__mockResume[resumeKey];
+                let bytes =
+                  saved && saved.total === total && saved.bytes < total
+                    ? saved.bytes
+                    : 0;
+                emit("sftp://transfer", {
+                  id, termId: args.termId, name, kind,
+                  state: "start", bytes, total,
+                });
+                if (bytes > 0) {
+                  emit("sftp://transfer", {
+                    id, termId: args.termId, name, kind,
+                    state: "progress", bytes, total,
+                  });
+                }
+                return new Promise((resolve, reject) => {
+                  const step = Math.max(1, Math.round(total / 6));
+                  const timer = setInterval(() => {
+                    if (cancelled.has(id)) {
+                      clearInterval(timer);
+                      window.__mockResume[resumeKey] = { bytes, total };
+                      emit("sftp://transfer", {
+                        id, termId: args.termId, name, kind,
+                        state: "cancelled", bytes, total, message: "已取消",
+                      });
+                      reject(new Error("已取消"));
+                      return;
+                    }
+                    bytes = Math.min(total, bytes + step);
+                    emit("sftp://transfer", {
+                      id, termId: args.termId, name, kind,
+                      state: "progress", bytes, total,
+                    });
+                    if (bytes >= total) {
+                      clearInterval(timer);
+                      delete window.__mockResume[resumeKey];
+                      emit("sftp://transfer", {
+                        id, termId: args.termId, name, kind,
+                        state: "done", bytes: total, total,
+                      });
+                      if (kind === "upload") {
+                        const dir = String(args.remoteDir || "");
+                        if (FS[dir]) {
+                          // 与真实后端一致：同名目标会被覆盖
+                          FS[dir] = FS[dir].filter((e) => e.name !== name);
+                          FS[dir].push({ name, size: total });
+                        }
+                        resolve(tJoin(dir, name));
+                      } else {
+                        const raw = String(args.local || "");
+                        if (LOCAL_FS[raw] && raw !== "/") {
+                          const nm = tUnique(LOCAL_FS, raw, name);
+                          LOCAL_FS[raw].push({ name: nm, isDir: false, size: total });
+                        } else {
+                          const dir = tParent(raw);
+                          const base = tBase(raw);
+                          if (LOCAL_FS[dir]) {
+                            const nm = tUnique(LOCAL_FS, dir, base);
+                            LOCAL_FS[dir].push({ name: nm, size: total });
+                          }
+                        }
+                        resolve(null);
+                      }
+                    }
+                  }, 160);
+                });
+              }
+              case "sftp_cancel": {
+                const cancelled = (window.__mockCancelled =
+                  window.__mockCancelled || new Set());
+                cancelled.add(args.id);
+                return true;
+              }
+              case "sftp_mkdir": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const dir = tParent(raw);
+                const name = tBase(raw);
+                if (!FS[dir]) throw new Error(`目标目录不存在：${dir}`);
+                if (FS[dir].some((e) => e.name === name)) {
+                  throw new Error(`已存在同名文件或目录：${name}`);
+                }
+                FS[dir].push({ name, isDir: true, size: 4096 });
+                FS[raw] = FS[raw] || [];
+                return null;
+              }
+              case "sftp_rename": {
+                const from = String(args.from || "").replace(/\/+$/, "");
+                const to = String(args.to || "").replace(/\/+$/, "");
+                tRename(FS, from, tParent(to), tBase(to));
+                tMoveMapKeys(REMOTE_TEXT, from, to);
+                return null;
+              }
+              case "sftp_remove": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                tRemoveTree(FS, raw);
+                tRemoveMapKeys(REMOTE_TEXT, raw);
+                return null;
+              }
+              case "sftp_create_file": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                if (tFind(FS, raw)) throw new Error(`目标文件已存在：${raw}`);
+                const dir = tParent(raw);
+                if (!FS[dir]) throw new Error(`目标目录不存在：${dir}`);
+                FS[dir].push({ name: tBase(raw), size: 0 });
+                REMOTE_TEXT[raw] = "";
+                return null;
+              }
+              case "sftp_read_text": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const ent = tFind(FS, raw);
+                if (!ent) throw new Error(`无法访问远端文件：${raw}`);
+                if (ent.isDir) throw new Error("目录不能作为文本编辑");
+                return REMOTE_TEXT[raw] !== undefined
+                  ? REMOTE_TEXT[raw]
+                  : `# ${tBase(raw)}\n\n（预览用 mock 文本内容）\n`;
+              }
+              case "sftp_write_text": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const content = String(args.content ?? "");
+                if (content.length > 2 * 1024 * 1024) {
+                  throw new Error("内容超过 2 MB，内置编辑器无法保存");
+                }
+                const ent = tFind(FS, raw);
+                if (!ent) throw new Error(`无法写入远端文件：${raw}`);
+                REMOTE_TEXT[raw] = content;
+                ent.size = enc.encode(content).length;
+                return null;
+              }
+              case "sftp_sha256": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const ent = tFind(FS, raw);
+                if (!ent) throw new Error(`无法访问远端文件：${raw}`);
+                if (ent.isDir) throw new Error("目录不能计算 SHA-256");
+                return mockSha(REMOTE_TEXT[raw] ?? `${raw}:${ent.size || 0}`);
+              }
+              case "sftp_accounts":
+                return MOCK_ACCOUNTS;
+              case "sftp_stat": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const ent = tFind(FS, raw);
+                if (!ent) throw new Error(`无法访问远端路径：${args.path}`);
+                return mockMeta(ent, true);
+              }
+              case "sftp_set_perms": {
+                const mode = Number(args.mode);
+                if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
+                  throw new Error("无效的权限值");
+                }
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                tApplyMeta(FS, raw, true, !!args.recursive, (ent) => {
+                  ent.mode = mode;
+                });
+                return null;
+              }
+              case "sftp_set_owner": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                if (!tFind(FS, raw)) throw new Error(`远端路径不存在：${raw}`);
+                const uidAcc =
+                  args.owner != null
+                    ? mockResolveAccount(MOCK_ACCOUNTS.users, args.owner, "user")
+                    : null;
+                const gidAcc =
+                  args.group != null
+                    ? mockResolveAccount(MOCK_ACCOUNTS.groups, args.group, "group")
+                    : null;
+                if (!uidAcc && !gidAcc) throw new Error("没有指定要修改的所有者或所属组");
+                tApplyMeta(FS, raw, true, !!args.recursive, (ent) => {
+                  if (uidAcc) {
+                    ent.uid = uidAcc.id;
+                    ent.owner = uidAcc.name;
+                  }
+                  if (gidAcc) {
+                    ent.gid = gidAcc.id;
+                    ent.group = gidAcc.name;
+                  }
+                });
+                return null;
+              }
+              case "sftp_copy":
+                return (args.sources || []).map((src) => {
+                  const target = tCopy(FS, src, args.destDir);
+                  tCopyMapKeys(REMOTE_TEXT, String(src).replace(/\/+$/, ""), target);
+                  return target;
+                });
+              case "sftp_move": {
+                const out = [];
+                for (const src of args.sources || []) {
+                  const target = tMove(FS, src, args.destDir);
+                  if (target) {
+                    tMoveMapKeys(REMOTE_TEXT, String(src).replace(/\/+$/, ""), target);
+                    out.push(target);
+                  }
+                }
+                return out;
+              }
+              case "sftp_compress":
+                return tCompress(FS, args.path, null);
+              case "sftp_extract":
+                return tExtract(FS, args.path, args.dest || null);
+              case "local_home":
+                return "/Users/mock";
+              case "local_list": {
+                const p = String(args.path || "/Users/mock").replace(/\/$/, "") || "/";
+                const list = LOCAL_FS[p];
+                if (!list) {
+                  if (p === "/") return [
+                    { name: "Users", path: "/Users", isDir: true, isLink: false, size: 0, modified: now - 3600 },
+                  ];
+                  if (p === "/Users") return [
+                    { name: "mock", path: "/Users/mock", isDir: true, isLink: false, size: 0, modified: now - 3600 },
+                  ];
+                  throw new Error(`无法访问目录：${args.path}`);
+                }
+                return list.map((e) => ({
+                  name: e.name,
+                  path: p + "/" + e.name,
+                  isDir: !!e.isDir,
+                  isLink: false,
+                  size: e.size || 0,
+                  modified: now - 3600,
+                }));
+              }
+              case "local_mkdir": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const dir = tParent(raw);
+                const name = tBase(raw);
+                if (!LOCAL_FS[dir]) throw new Error(`目标目录不存在：${dir}`);
+                if (LOCAL_FS[dir].some((e) => e.name === name)) {
+                  throw new Error(`已存在同名文件或文件夹：${name}`);
+                }
+                LOCAL_FS[dir].push({ name, isDir: true, size: 0 });
+                LOCAL_FS[raw] = [];
+                return null;
+              }
+              case "local_rename": {
+                const from = String(args.from || "").replace(/\/+$/, "");
+                const to = String(args.to || "").replace(/\/+$/, "");
+                tRename(LOCAL_FS, from, tParent(to), tBase(to));
+                tMoveMapKeys(LOCAL_TEXT, from, to);
+                return null;
+              }
+              case "local_remove": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                tRemoveTree(LOCAL_FS, raw);
+                tRemoveMapKeys(LOCAL_TEXT, raw);
+                return null;
+              }
+              case "local_import": {
+                const dir = String(args.destDir || "");
+                const list = LOCAL_FS[dir];
+                if (!list) throw new Error(`目标目录不存在：${dir}`);
+                const out = [];
+                for (const src of args.sources || []) {
+                  const name = String(src).split(/[\\/]/).pop() || "file";
+                  let target = name;
+                  let n = 1;
+                  while (list.some((e) => e.name === target)) {
+                    const dot = name.lastIndexOf(".");
+                    const stem = dot > 0 ? name.slice(0, dot) : name;
+                    const ext = dot > 0 ? name.slice(dot) : "";
+                    target = `${stem} (${n++})${ext}`;
+                  }
+                  list.push({ name: target, size: 1234 });
+                  out.push(dir + "/" + target);
+                }
+                return out;
+              }
+              case "local_export":
+              case "local_open":
+              case "local_reveal":
+                return null;
+              case "local_create_file": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                if (tFind(LOCAL_FS, raw)) {
+                  throw new Error(`无法创建文件（同名文件可能已存在）：${raw}`);
+                }
+                const dir = tParent(raw);
+                if (!LOCAL_FS[dir]) throw new Error(`目标目录不存在：${dir}`);
+                LOCAL_FS[dir].push({ name: tBase(raw), size: 0 });
+                LOCAL_TEXT[raw] = "";
+                return null;
+              }
+              case "local_read_text": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const ent = tFind(LOCAL_FS, raw);
+                if (!ent) throw new Error(`无法访问：${raw}`);
+                if (ent.isDir) throw new Error("目录不能作为文本编辑");
+                return LOCAL_TEXT[raw] !== undefined
+                  ? LOCAL_TEXT[raw]
+                  : `（预览用 mock 文本内容）\n${tBase(raw)}\n`;
+              }
+              case "local_write_text": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const content = String(args.content ?? "");
+                if (content.length > 2 * 1024 * 1024) {
+                  throw new Error("内容超过 2 MB，内置编辑器无法保存");
+                }
+                const ent = tFind(LOCAL_FS, raw);
+                if (!ent) throw new Error(`无法保存：${raw}`);
+                LOCAL_TEXT[raw] = content;
+                ent.size = enc.encode(content).length;
+                return null;
+              }
+              case "local_sha256": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const ent = tFind(LOCAL_FS, raw);
+                if (!ent) throw new Error(`无法访问：${raw}`);
+                if (ent.isDir) throw new Error("目录不能计算 SHA-256");
+                return mockSha(LOCAL_TEXT[raw] ?? `${raw}:${ent.size || 0}`);
+              }
+              case "local_accounts":
+                return MOCK_ACCOUNTS;
+              case "local_stat": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                const ent = tFind(LOCAL_FS, raw);
+                if (!ent) throw new Error(`路径不存在：${args.path}`);
+                return mockMeta(ent, false);
+              }
+              case "local_set_perms": {
+                const mode = Number(args.mode);
+                if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) {
+                  throw new Error("无效的权限值");
+                }
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                tApplyMeta(LOCAL_FS, raw, false, !!args.recursive, (ent) => {
+                  ent.mode = mode;
+                });
+                return null;
+              }
+              case "local_set_owner": {
+                const raw = String(args.path || "").replace(/\/+$/, "");
+                if (!tFind(LOCAL_FS, raw)) throw new Error(`路径不存在：${raw}`);
+                const uidAcc =
+                  args.owner != null
+                    ? mockResolveAccount(MOCK_ACCOUNTS.users, args.owner, "user")
+                    : null;
+                const gidAcc =
+                  args.group != null
+                    ? mockResolveAccount(MOCK_ACCOUNTS.groups, args.group, "group")
+                    : null;
+                if (!uidAcc && !gidAcc) throw new Error("没有指定要修改的所有者或所属组");
+                tApplyMeta(LOCAL_FS, raw, false, !!args.recursive, (ent) => {
+                  if (uidAcc) {
+                    ent.uid = uidAcc.id;
+                    ent.owner = uidAcc.name;
+                  }
+                  if (gidAcc) {
+                    ent.gid = gidAcc.id;
+                    ent.group = gidAcc.name;
+                  }
+                });
+                return null;
+              }
+              case "local_copy":
+                return (args.sources || []).map((src) => {
+                  const target = tCopy(LOCAL_FS, src, args.destDir);
+                  tCopyMapKeys(LOCAL_TEXT, String(src).replace(/\/+$/, ""), target);
+                  return target;
+                });
+              case "local_move": {
+                const out = [];
+                for (const src of args.sources || []) {
+                  const target = tMove(LOCAL_FS, src, args.destDir);
+                  if (target) {
+                    tMoveMapKeys(LOCAL_TEXT, String(src).replace(/\/+$/, ""), target);
+                    out.push(target);
+                  }
+                }
+                return out;
+              }
+              case "local_compress": {
+                const paths = args.paths || [];
+                if (!paths.length) throw new Error("没有可压缩的文件");
+                return tCompress(LOCAL_FS, paths[0], args.dest || null);
+              }
+              case "local_extract":
+                return tExtract(LOCAL_FS, args.archive, args.dest || null);
+              case "plugin:clipboard-manager|write_text":
+                window.__mockClipboard = String(args.text ?? "");
+                return null;
+              case "plugin:clipboard-manager|read_text":
+                return window.__mockClipboard ?? "";
+              case "plugin:dialog|open":
+              case "plugin:dialog|save":
+                return typeof window.__mockDialogResult === "function"
+                  ? window.__mockDialogResult(cmd, args)
+                  : window.__mockDialogResult ?? null;
+              default:
+                console.warn("[mock] unhandled invoke:", cmd, args);
+                return null;
+            }
+          },
+        };
+      })();
+
+      // 自动打开第一个会话，方便截图/预览
+      window.addEventListener("load", () => {
+        setTimeout(() => {
+          const items = [...document.querySelectorAll(".session-item")];
+          const target = items.find((el) => el.textContent.includes("生产环境 Web-01"));
+          (target || items[0])?.click();
+          // 预览命令速查：mock.html?open=commands
+          if (new URLSearchParams(location.search).get("open") === "commands") {
+            setTimeout(() => document.querySelector(".cmd-entry")?.click(), 500);
+          }
+        }, 260);
+      });
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

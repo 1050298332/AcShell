@@ -1,0 +1,49 @@
+# 依赖与构建产物
+node_modules
+dist
+dist-ssr
+*.local
+src-tauri/target
+src-tauri/gen
+src-tauri/rdp-helper/target
+src-tauri/binaries
+
+# 发布产物（安装包单独上传 Releases）
+*.dmg
+*.pkg
+*.msi
+*.exe
+*.AppImage
+*.deb
+*.rpm
+*.app/
+release/
+
+# 本机敏感数据，绝不入库
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+known_hosts
+known_hosts.json
+sessions.json
+credentials.*
+
+# 系统 / 编辑器
+.DS_Store
+.idea
+.vscode/*
+!.vscode/extensions.json
+
+# 日志与临时文件
+*.log
+npm-debug.log*
+
+# Windows 交叉打包产物
+dist-windows

@@ -1,0 +1,1162 @@
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { Sidebar } from "./components/Sidebar";
+import { TerminalPane } from "./components/TerminalPane";
+import { SftpPanel } from "./components/SftpPanel";
+import { LocalFilesPanel } from "./components/LocalFilesPanel";
+import { ForwardDialog } from "./components/ForwardDialog";
+import { SessionDialog, type SessionSecretInput } from "./components/SessionDialog";
+import { VncCredDialog } from "./components/VncCredDialog";
+import { RdpCredDialog } from "./components/RdpCredDialog";
+import { ResourceMonitor } from "./components/ResourceMonitor";
+import { ServerClock } from "./components/ServerClock";
+import { CommandSheet } from "./components/CommandSheet";
+import { KnownHostsDialog } from "./components/KnownHostsDialog";
+import { AboutDialog } from "./components/AboutDialog";
+import { ConfirmDialog, PromptDialog } from "./components/Modal";
+import { readClipboard, writeClipboard } from "./lib/clipboard";
+import {
+  ContextMenuHost,
+  copyToClipboard,
+  openContextMenu,
+  type MenuItem,
+} from "./components/ContextMenu";
+import {
+  IconBook,
+  IconClose,
+  IconFolder,
+  IconPlus,
+  IconShield,
+  IconTerminal,
+} from "./components/Icons";
+import { api, errText } from "./lib/api";
+import { initBus } from "./lib/bus";
+import { flavorOfSession } from "./lib/commands";
+import type {
+  OpenInfo,
+  Session,
+  Tab,
+  TabStatus,
+  Toast,
+  VncCredentials,
+} from "./types";
+import { emptySession } from "./types";
+import { sessionSubtitle } from "./lib/format";
+
+// noVNC 体积较大，且只在打开 VNC 标签时才需要
+const VncPane = lazy(() =>
+  import("./components/VncPane").then((m) => ({ default: m.VncPane })),
+);
+// RDP 组件同样按需加载
+const RdpPane = lazy(() =>
+  import("./components/RdpPane").then((m) => ({ default: m.RdpPane })),
+);
+
+type AskState =
+  | { mode: "password" | "passphrase"; session: Session }
+  | { mode: "rdp"; session: Session }
+  | {
+      mode: "vnc";
+      session: Session;
+      termId: string;
+      types: string[];
+      resolve: (creds: VncCredentials | null) => void;
+    }
+  | null;
+
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+const MOD = IS_MAC ? "⌘" : "Ctrl+";
+
+/** 把剪贴板文本插到输入框 / 可编辑区域的光标处，并触发 React 的 onChange。 */
+function insertIntoEditable(el: HTMLElement, text: string) {
+  el.focus();
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    const start = el.selectionStart ?? el.value.length;
+    const end = el.selectionEnd ?? el.value.length;
+    const next = el.value.slice(0, start) + text + el.value.slice(end);
+    const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    if (setter) setter.call(el, next);
+    else el.value = next;
+    el.setSelectionRange(start + text.length, start + text.length);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    return;
+  }
+  document.execCommand("insertText", false, text);
+}
+
+/** 通用右键菜单：普通文本 / 输入框上的复制、粘贴、全选。 */
+function genericMenu(target: EventTarget | null): MenuItem[] {
+  const el = target instanceof HTMLElement ? target : null;
+  const editable = el?.closest<HTMLElement>(
+    "input, textarea, [contenteditable='true']",
+  );
+  const inputSelection =
+    editable instanceof HTMLInputElement || editable instanceof HTMLTextAreaElement
+      ? editable.value.slice(editable.selectionStart ?? 0, editable.selectionEnd ?? 0)
+      : "";
+  const selection = window.getSelection()?.toString() || inputSelection;
+  return [
+    {
+      label: "复制",
+      shortcut: `${MOD}C`,
+      disabled: !selection,
+      onSelect: () => void writeClipboard(selection).catch(() => {}),
+    },
+    {
+      label: "粘贴",
+      shortcut: `${MOD}V`,
+      disabled: !editable,
+      onSelect: () => {
+        if (!editable) return;
+        readClipboard()
+          .then((text) => text && insertIntoEditable(editable, text))
+          .catch(() => {});
+      },
+    },
+    {
+      label: "全选",
+      shortcut: `${MOD}A`,
+      onSelect: () => {
+        if (editable instanceof HTMLInputElement || editable instanceof HTMLTextAreaElement) {
+          editable.focus();
+          editable.select();
+          return;
+        }
+        const range = document.createRange();
+        range.selectNodeContents(editable ?? document.body);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      },
+    },
+  ];
+}
+
+export default function App() {
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [tabs, setTabs] = useState<Tab[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Session | "new" | null>(null);
+  const [ask, setAsk] = useState<AskState>(null);
+  const [askBusy, setAskBusy] = useState(false);
+  const [askError, setAskError] = useState<string | undefined>();
+  const [askRemember, setAskRemember] = useState(true);
+  const [deleting, setDeleting] = useState<Session | null>(null);
+  const [showKnownHosts, setShowKnownHosts] = useState(false);
+  const [showAbout, setShowAbout] = useState(false);
+  const [showCommands, setShowCommands] = useState(false);
+  const [showForwards, setShowForwards] = useState(false);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+
+  const tabsRef = useRef<Tab[]>([]);
+  tabsRef.current = tabs;
+  const activeRef = useRef<string | null>(null);
+  activeRef.current = activeId;
+  const sessionsRef = useRef<Session[]>([]);
+  sessionsRef.current = sessions;
+
+  const toast = useCallback((text: string, tone: Toast["tone"] = "info") => {
+    const id = crypto.randomUUID();
+    setToasts((t) => [...t, { id, text, tone }]);
+    window.setTimeout(() => {
+      setToasts((t) => t.filter((x) => x.id !== id));
+    }, 4600);
+  }, []);
+
+  useEffect(() => {
+    initBus().catch(() => {});
+    api
+      .sessions()
+      .then(setSessions)
+      .catch((e) => toast(errText(e), "error"));
+  }, [toast]);
+
+  const patchTab = useCallback((id: string, patch: Partial<Tab>) => {
+    setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+  }, []);
+
+  const closeTab = useCallback((id: string) => {
+    const prev = tabsRef.current;
+    const idx = prev.findIndex((t) => t.id === id);
+    const next = prev.filter((t) => t.id !== id);
+    setTabs(next);
+    if (activeRef.current === id) {
+      const fallback = next[Math.min(idx, next.length - 1)];
+      setActiveId(fallback ? fallback.id : null);
+    }
+  }, []);
+
+  const closeOtherTabs = useCallback((keepId: string) => {
+    setTabs((prev) => prev.filter((t) => t.id === keepId));
+    setActiveId(keepId);
+  }, []);
+
+  const closeTabsRight = useCallback((id: string) => {
+    const prev = tabsRef.current;
+    const idx = prev.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    const next = prev.slice(0, idx + 1);
+    setTabs(next);
+    if (activeRef.current && !next.some((t) => t.id === activeRef.current)) {
+      setActiveId(id);
+    }
+  }, []);
+
+  const closeAllTabs = useCallback(() => {
+    setTabs([]);
+    setActiveId(null);
+  }, []);
+
+  const openEditor = useCallback((target: Session | "new") => {
+    setShowForwards(false);
+    setShowKnownHosts(false);
+    setEditing(target);
+  }, []);
+
+  const spawnTab = useCallback(
+    (
+      s: Session,
+      creds: {
+        password?: string;
+        passphrase?: string;
+        username?: string;
+        credentials?: VncCredentials;
+      },
+    ) => {
+      if (s.kind === "ssh" && s.auth === "agent") {
+        toast("ssh-agent 尚未接入，请在会话设置里改用密码或私钥", "error");
+        return;
+      }
+      const dup = tabsRef.current.find(
+        (t) => t.sessionId === s.id && t.status === "connecting",
+      );
+      if (dup) {
+        setActiveId(dup.id);
+        return;
+      }
+      const id = crypto.randomUUID();
+      const tab: Tab = {
+        id,
+        sessionId: s.id,
+        title: s.name || s.host || "本机终端",
+        status: "connecting",
+        showSftp: s.kind === "ssh" || s.kind === "local",
+        password: creds.password,
+        passphrase: creds.passphrase,
+        loginUser: creds.username,
+        credentials: creds.credentials,
+        attempt: 0,
+      };
+      setTabs((prev) => [...prev, tab]);
+      setActiveId(id);
+    },
+    [toast],
+  );
+
+  const openSession = useCallback(
+    async (s: Session) => {
+      const loadSecret = async () => {
+        try {
+          return await api.secretGet(s.id);
+        } catch {
+          return null;
+        }
+      };
+      if (s.kind === "vnc") {
+        const sec = await loadSecret();
+        spawnTab(
+          s,
+          sec
+            ? {
+                credentials: {
+                  username: sec.username || undefined,
+                  password: sec.password,
+                },
+              }
+            : {},
+        );
+        return;
+      }
+      if (s.kind === "rdp") {
+        const sec = await loadSecret();
+        if (sec) {
+          spawnTab(s, {
+            password: sec.password,
+            username: sec.username || s.user || undefined,
+          });
+          return;
+        }
+        setAskError(undefined);
+        setAsk({ session: s, mode: "rdp" });
+        return;
+      }
+      if (s.kind === "ssh" && s.auth === "password") {
+        const sec = await loadSecret();
+        if (sec) {
+          spawnTab(s, { password: sec.password });
+          return;
+        }
+        setAskError(undefined);
+        setAsk({ session: s, mode: "password" });
+        return;
+      }
+      spawnTab(s, {});
+    },
+    [spawnTab],
+  );
+
+  const quickLocal = useCallback(async () => {
+    const local = sessionsRef.current.find((s) => s.kind === "local");
+    if (local) {
+      spawnTab(local, {});
+      return;
+    }
+    const s: Session = {
+      ...emptySession(),
+      id: crypto.randomUUID(),
+      name: "本机终端",
+      kind: "local",
+      group: "",
+      color: "#7fe08c",
+    };
+    try {
+      const list = await api.saveSession(s);
+      setSessions(list);
+      spawnTab(s, {});
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  }, [spawnTab, toast]);
+
+  const duplicateSession = useCallback(
+    async (s: Session) => {
+      const copy: Session = {
+        ...s,
+        id: crypto.randomUUID(),
+        name: `${s.name || "未命名"} 副本`,
+        lastUsed: Date.now(),
+        order: 0,
+      };
+      try {
+        const list = await api.saveSession(copy);
+        setSessions(list);
+        toast(`已创建「${copy.name}」`, "ok");
+      } catch (e) {
+        toast(errText(e), "error");
+      }
+    },
+    [toast],
+  );
+
+  const handleInfo = useCallback(
+    (termId: string, info: OpenInfo) => {
+      patchTab(termId, {
+        home: info.home ?? null,
+        hostKey: info.hostKey ?? null,
+        shell: info.shell ?? null,
+      });
+      for (const w of info.warnings ?? []) toast(w, "error");
+      if (info.hostKeyNew && info.hostKey) {
+        toast(`首次连接，已记录主机指纹\n${info.hostKey}`, "ok");
+      }
+    },
+    [patchTab, toast],
+  );
+
+  const handleStatus = useCallback(
+    (termId: string, status: TabStatus, error?: string) => {
+      patchTab(termId, { status, error });
+    },
+    [patchTab],
+  );
+
+  const handleFailed = useCallback(
+    (termId: string, message: string) => {
+      const tab = tabsRef.current.find((t) => t.id === termId);
+      if (!tab) return;
+      const session = sessionsRef.current.find((s) => s.id === tab.sessionId);
+      if (!session) return;
+      if (
+        session.auth === "key" &&
+        !tab.passphrase &&
+        /口令|passphrase|decrypt|encrypted|bcrypt/i.test(message)
+      ) {
+        closeTab(termId);
+        setAskError(undefined);
+        setAsk({ session, mode: "passphrase" });
+      }
+    },
+    [closeTab],
+  );
+
+  const retryTab = useCallback(
+    (termId: string) => {
+      const tab = tabsRef.current.find((t) => t.id === termId);
+      if (!tab) return;
+      const session = sessionsRef.current.find((s) => s.id === tab.sessionId);
+      if (!session) return;
+      const msg = tab.error || "";
+      if (session.kind === "vnc") {
+        // 认证失败时清掉旧凭据和已保存密码，下次连接会重新弹出输入框
+        const authIssue = /认证|密码|凭据|password|credential/i.test(msg);
+        if (authIssue) api.secretDelete(session.id).catch(() => {});
+        patchTab(termId, {
+          status: "connecting",
+          error: undefined,
+          attempt: (tab.attempt ?? 0) + 1,
+          ...(authIssue ? { credentials: undefined } : {}),
+        });
+        return;
+      }
+      if (session.kind === "rdp") {
+        // 登录被拒时清掉已保存密码并重新弹出用户名/密码框，别拿旧密码再撞一次
+        if (/认证失败|登录失败|密码|凭据|password|credential|logon|login/i.test(msg)) {
+          api.secretDelete(session.id).catch(() => {});
+          closeTab(termId);
+          setAskError(msg);
+          setAskRemember(true);
+          setAsk({ session, mode: "rdp" });
+          return;
+        }
+        patchTab(termId, {
+          status: "connecting",
+          error: undefined,
+          attempt: (tab.attempt ?? 0) + 1,
+        });
+        return;
+      }
+      // 密码错了：清掉已保存密码并重新询问，别拿旧密码再撞一次
+      if (session.auth === "password" && /认证失败|密码|permission denied/i.test(msg)) {
+        api.secretDelete(session.id).catch(() => {});
+        closeTab(termId);
+        setAskError(msg);
+        setAskRemember(true);
+        setAsk({ session, mode: "password" });
+        return;
+      }
+      patchTab(termId, {
+        status: "connecting",
+        error: undefined,
+        attempt: (tab.attempt ?? 0) + 1,
+      });
+    },
+    [closeTab, patchTab],
+  );
+
+  const saveRememberedSecret = useCallback(
+    (sessionId: string, password: string, username?: string) => {
+      api
+        .secretSave(sessionId, password, username)
+        .then(() => toast("凭据已加密保存到本机", "ok"))
+        .catch((e) => toast(`凭据保存失败：${errText(e)}`, "error"));
+    },
+    [toast],
+  );
+
+  const submitCredential = useCallback(
+    (value: string) => {
+      if (!ask || ask.mode === "vnc" || ask.mode === "rdp") return;
+      setAskBusy(true);
+      setAskError(undefined);
+      const creds =
+        ask.mode === "password" ? { password: value } : { passphrase: value };
+      if (ask.mode === "password") {
+        if (askRemember) saveRememberedSecret(ask.session.id, value);
+        else api.secretDelete(ask.session.id).catch(() => {});
+      }
+      spawnTab(ask.session, creds);
+      setAskBusy(false);
+      setAsk(null);
+    },
+    [ask, askRemember, saveRememberedSecret, spawnTab],
+  );
+
+  /// VncPane 在服务器要求凭据时调用，返回 null 表示用户取消。
+  const requestVncCredentials = useCallback(
+    (termId: string, types: string[]) => {
+      const tab = tabsRef.current.find((t) => t.id === termId);
+      const session = tab
+        ? sessionsRef.current.find((s) => s.id === tab.sessionId)
+        : undefined;
+      if (!session) return Promise.resolve<VncCredentials | null>(null);
+      return new Promise<VncCredentials | null>((resolve) => {
+        setAsk({
+          mode: "vnc",
+          session,
+          termId,
+          types: types.length ? types : ["password"],
+          resolve: (creds) => {
+            if (creds) patchTab(termId, { credentials: creds });
+            resolve(creds);
+          },
+        });
+      });
+    },
+    [patchTab],
+  );
+
+  async function importSshConfig() {
+    try {
+      const res = await api.importSshConfig();
+      setSessions(res.sessions);
+      const skipped = res.skipped ? `，跳过 ${res.skipped} 个已存在` : "";
+      toast(
+        res.imported > 0 ? `已从 ~/.ssh/config 导入 ${res.imported} 个会话${skipped}` : `没有新会话可导入${skipped}`,
+        res.imported > 0 ? "ok" : "info",
+      );
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  }
+
+  async function importSessionsJson() {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        title: "导入会话",
+        filters: [{ name: "会话 JSON", extensions: ["json"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const res = await api.importSessions(picked);
+      setSessions(res.sessions);
+      const skipped = res.skipped ? `，跳过 ${res.skipped} 个已存在` : "";
+      toast(
+        res.imported > 0
+          ? `已导入 ${res.imported} 个会话${skipped}`
+          : `没有新会话可导入${skipped}`,
+        res.imported > 0 ? "ok" : "info",
+      );
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  }
+
+  async function exportSessionsJson() {
+    try {
+      const target = await saveDialog({
+        defaultPath: "acshell-sessions.json",
+        title: "导出全部会话",
+        filters: [{ name: "会话 JSON", extensions: ["json"] }],
+      });
+      if (!target) return;
+      const count = await api.exportSessions(target);
+      toast(`已导出 ${count} 个会话（不含密码）`, "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  }
+
+  const arrangeSessions = useCallback(
+    async (ordered: Session[], changed: Session[]) => {
+      try {
+        for (const s of changed) {
+          await api.saveSession(s);
+        }
+        const list = await api.reorderSessions(ordered.map((s) => s.id));
+        setSessions(list);
+      } catch (e) {
+        toast(errText(e), "error");
+      }
+    },
+    [toast],
+  );
+
+  async function saveSession(s: Session, secret?: SessionSecretInput) {
+    let list: Session[];
+    try {
+      list = await api.saveSession(s);
+    } catch (e) {
+      toast(errText(e), "error");
+      return;
+    }
+    setSessions(list);
+    setEditing(null);
+    if (!secret) {
+      toast(`已保存「${s.name}」`, "ok");
+      return;
+    }
+    try {
+      if (secret.remember && secret.password) {
+        await api.secretSave(s.id, secret.password, secret.username);
+        toast(`已保存「${s.name}」，密码已加密保存`, "ok");
+      } else {
+        await api.secretDelete(s.id);
+        toast(`已保存「${s.name}」`, "ok");
+      }
+    } catch (e) {
+      toast(`已保存「${s.name}」，但密码保存失败：${errText(e)}`, "error");
+    }
+  }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      // 避免抢占 shell 的 Ctrl+T / Ctrl+W（粘贴、删词）
+      const meta = IS_MAC ? e.metaKey : e.ctrlKey && e.shiftKey;
+      if (!meta) return;
+      const k = e.key.toLowerCase();
+      if (k === "t") {
+        e.preventDefault();
+        openEditor("new");
+      } else if (k === "w") {
+        e.preventDefault();
+        if (activeRef.current) closeTab(activeRef.current);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [closeTab, openEditor]);
+
+  // 全局接管右键：屏蔽 WebView 自带的「另存为 / 重新加载 / 检查」，
+  // 各组件会用更实用的专属菜单并调用 preventDefault，这里只兜底输入框与普通文本。
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      openContextMenu(e, genericMenu(e.target));
+    };
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => window.removeEventListener("contextmenu", onContextMenu);
+  }, []);
+
+  const activeTab = tabs.find((t) => t.id === activeId) || null;
+  const activeSession = activeTab
+    ? sessions.find((s) => s.id === activeTab.sessionId) || null
+    : null;
+  const groups = [...new Set(sessions.map((s) => s.group.trim()).filter(Boolean))];
+
+  return (
+    <div className="app">
+      <Sidebar
+        sessions={sessions}
+        activeSessionId={activeTab?.sessionId ?? null}
+        onOpen={openSession}
+        onNew={() => openEditor("new")}
+        onEdit={(s) => openEditor(s)}
+        onDelete={(s) => setDeleting(s)}
+        onDuplicate={duplicateSession}
+        onArrange={arrangeSessions}
+        onKnownHosts={() => setShowKnownHosts(true)}
+        onAbout={() => setShowAbout(true)}
+        onImport={importSshConfig}
+        onImportSessions={importSessionsJson}
+        onExportSessions={exportSessionsJson}
+        onToast={toast}
+      />
+
+      <div className="main">
+        <div className="tabbar-row">
+          <div className="tabbar">
+            {tabs.map((t, tabIndex) => (
+              <div
+                key={t.id}
+                className={`tab ${t.id === activeId ? "active" : ""}`}
+                onClick={() => setActiveId(t.id)}
+                onAuxClick={(e) => {
+                  if (e.button === 1) closeTab(t.id);
+                }}
+                onContextMenu={(e) => {
+                  const s = sessions.find((x) => x.id === t.sessionId);
+                  const isSsh = s?.kind === "ssh";
+                  const isLocal = s?.kind === "local";
+                  const isFiles = isSsh || isLocal;
+                  openContextMenu(
+                    e,
+                    [
+                      {
+                        label: "关闭标签",
+                        shortcut: IS_MAC ? "⌘W" : "Ctrl+Shift+W",
+                        onSelect: () => closeTab(t.id),
+                      },
+                      {
+                        label: "关闭其他标签",
+                        disabled: tabs.length < 2,
+                        onSelect: () => closeOtherTabs(t.id),
+                      },
+                      {
+                        label: "关闭右侧标签",
+                        disabled: tabIndex === tabs.length - 1,
+                        onSelect: () => closeTabsRight(t.id),
+                      },
+                      { separator: true },
+                      {
+                        label: "重新连接",
+                        disabled: t.status === "open" || t.status === "connecting",
+                        onSelect: () => retryTab(t.id),
+                      },
+                      {
+                        label: t.showSftp
+                          ? "收起文件面板"
+                          : isSsh
+                            ? "打开 SFTP 文件面板"
+                            : "打开本机文件面板",
+                        disabled: !isFiles,
+                        onSelect: () => patchTab(t.id, { showSftp: !t.showSftp }),
+                      },
+                      {
+                        label: "常用命令速查",
+                        disabled: !isFiles,
+                        onSelect: () => {
+                          setActiveId(t.id);
+                          setShowCommands(true);
+                        },
+                      },
+                      { separator: true },
+                      {
+                        label: "复制标签名称",
+                        onSelect: () => copyToClipboard(t.title, toast),
+                      },
+                      {
+                        label: "关闭全部标签",
+                        danger: true,
+                        disabled: tabs.length === 0,
+                        onSelect: closeAllTabs,
+                      },
+                    ],
+                    {
+                      title: t.title,
+                      note: s && s.kind !== "local"
+                        ? `${s.user ? `${s.user}@` : ""}${s.host}:${s.port}`
+                        : undefined,
+                    },
+                  );
+                }}
+                title={t.error || t.title}
+              >
+                <span className={`tab-dot ${t.status}`} />
+                <span className="tab-title">{t.title}</span>
+                <button
+                  className="tab-close"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(t.id);
+                  }}
+                >
+                  <IconClose size={12} />
+                </button>
+              </div>
+            ))}
+            <button className="tab-plus" title={IS_MAC ? "新建连接 (⌘T)" : "新建连接 (Ctrl+Shift+T)"} onClick={() => openEditor("new")}>
+              <IconPlus size={15} />
+            </button>
+          </div>
+          {(activeSession?.kind === "ssh" || activeSession?.kind === "local") &&
+            activeTab && (
+              <div className="tabbar-tools">
+                <button
+                  className="cmd-entry"
+                  onClick={() => setShowCommands(true)}
+                  title="常用命令速查（输入命令时也会自动显示中文说明）"
+                >
+                  <IconBook size={14} />
+                  <span>常用命令</span>
+                </button>
+                <button
+                  className={`sftp-entry ${activeTab.showSftp ? "on" : ""}`}
+                  onClick={() =>
+                    patchTab(activeTab.id, { showSftp: !activeTab.showSftp })
+                  }
+                  title={
+                    activeTab.showSftp
+                      ? activeSession.kind === "ssh"
+                        ? "收起 SFTP 文件面板"
+                        : "收起本机文件面板"
+                      : activeSession.kind === "ssh"
+                        ? "打开 SFTP 文件面板（基于 SSH 加密通道）"
+                        : "打开本机文件面板（浏览与复制本机文件）"
+                  }
+                >
+                  <IconFolder size={14} />
+                  <span>{activeSession.kind === "ssh" ? "SFTP 文件" : "本机文件"}</span>
+                  {activeTab.showSftp && <span className="sftp-entry-dot" />}
+                </button>
+              </div>
+            )}
+        </div>
+
+        <div className="workspace">
+          {tabs.length === 0 ? (
+            <div className="empty">
+              <svg width="150" height="150" viewBox="0 0 1024 1024" aria-hidden>
+                <defs>
+                  <linearGradient id="emptyGrad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="1024">
+                    <stop offset="0%" stopColor="#5ef0c8" stopOpacity="0.9" />
+                    <stop offset="100%" stopColor="#18aa8c" stopOpacity="0.55" />
+                  </linearGradient>
+                </defs>
+                <rect
+                  x="72"
+                  y="72"
+                  width="880"
+                  height="880"
+                  rx="190"
+                  fill="none"
+                  stroke="#1b2431"
+                  strokeWidth="10"
+                />
+                <path
+                  d="M356 340 L556 512 L356 684"
+                  fill="none"
+                  stroke="url(#emptyGrad)"
+                  strokeWidth="52"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M624 700 H772"
+                  fill="none"
+                  stroke="url(#emptyGrad)"
+                  strokeWidth="52"
+                  strokeLinecap="round"
+                />
+              </svg>
+              <h2>AcShell · 终端工作台</h2>
+              <p>
+                一个窗口完成 <b>SSH 连接</b>、<b>远程桌面</b> 与 <b>文件传输</b>
+                <br />
+                新建连接开始，或先打开本机终端试试
+              </p>
+              <div className="actions">
+                <button className="btn primary" onClick={() => openEditor("new")}>
+                  <IconPlus size={14} /> 新建连接
+                </button>
+                <button className="btn" onClick={quickLocal}>
+                  <IconTerminal size={14} /> 本机终端
+                </button>
+              </div>
+              <p style={{ marginTop: 22, fontSize: 11.5 }}>
+                快捷键 <span className="kbd">{IS_MAC ? "⌘T" : "Ctrl+Shift+T"}</span> 新建 ·{" "}
+                <span className="kbd">{IS_MAC ? "⌘W" : "Ctrl+Shift+W"}</span> 关闭标签
+              </p>
+            </div>
+          ) : (
+            tabs.map((t) => {
+              const s = sessions.find((x) => x.id === t.sessionId);
+              if (!s) return null;
+              const isActive = t.id === activeId;
+              return (
+                <div
+                  key={t.id}
+                  style={{
+                    display: isActive ? "flex" : "none",
+                    flex: 1,
+                    minWidth: 0,
+                    minHeight: 0,
+                  }}
+                >
+                  <div className="term-area">
+                    {s.kind === "vnc" ? (
+                      <Suspense
+                        fallback={
+                          <div className="term-overlay">
+                            <span className="spinner" />
+                            正在加载远程桌面组件…
+                          </div>
+                        }
+                      >
+                        <VncPane
+                          tab={t}
+                          session={s}
+                          active={isActive}
+                          onStatus={handleStatus}
+                          onNeedCredentials={requestVncCredentials}
+                          onRetry={retryTab}
+                          onCloseTab={closeTab}
+                        />
+                      </Suspense>
+                    ) : s.kind === "rdp" ? (
+                      <Suspense
+                        fallback={
+                          <div className="term-overlay">
+                            <span className="spinner" />
+                            正在加载 RDP 组件…
+                          </div>
+                        }
+                      >
+                        <RdpPane
+                          tab={t}
+                          session={s}
+                          active={isActive}
+                          onStatus={handleStatus}
+                          onRetry={retryTab}
+                          onCloseTab={closeTab}
+                        />
+                      </Suspense>
+                    ) : (
+                      <TerminalPane
+                        tab={t}
+                        session={s}
+                        active={isActive}
+                        showFiles={t.showSftp}
+                        onInfo={handleInfo}
+                        onStatus={handleStatus}
+                        onFailed={handleFailed}
+                        onRetry={retryTab}
+                        onCloseTab={closeTab}
+                        onToggleFiles={() => patchTab(t.id, { showSftp: !t.showSftp })}
+                        onShowCommands={() => {
+                          setActiveId(t.id);
+                          setShowCommands(true);
+                        }}
+                        onToast={toast}
+                      />
+                    )}
+                  </div>
+                  {s.kind === "ssh" && t.showSftp && (
+                    <SftpPanel
+                      termId={t.id}
+                      active={isActive}
+                      ready={t.status === "open" || t.status === "closed"}
+                      initialPath={t.home}
+                      label={s.name}
+                      subtitle={s.user ? `${s.user}@${s.host}` : s.host}
+                      onToast={toast}
+                      onClose={() => patchTab(t.id, { showSftp: false })}
+                    />
+                  )}
+                  {s.kind === "local" && t.showSftp && (
+                    <LocalFilesPanel
+                      active={isActive}
+                      label={s.name}
+                      subtitle="本机文件系统"
+                      onToast={toast}
+                      onClose={() => patchTab(t.id, { showSftp: false })}
+                    />
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="statusbar">
+          <span className={activeTab?.status === "open" ? "status-ok" : ""}>
+            {activeTab
+              ? activeTab.status === "open"
+                ? "● 已连接"
+                : activeTab.status === "connecting"
+                  ? "○ 连接中…"
+                  : activeTab.status === "error"
+                    ? "● 连接失败"
+                    : "○ 已断开"
+              : "就绪"}
+          </span>
+          {activeSession && (
+            <>
+              <span className="sep status-host-sep" />
+              <span className="status-host">
+                {activeSession.kind === "local"
+                  ? activeSession.name
+                  : sessionSubtitle(activeSession.host, activeSession.user, activeSession.port)}
+              </span>
+            </>
+          )}
+          {activeTab?.hostKey && (
+            <>
+              <span className="sep status-fp-sep" />
+              <span className="status-fingerprint" title={activeTab.hostKey}>
+                <IconShield size={11} /> {activeTab.hostKey.slice(0, 26)}…
+              </span>
+            </>
+          )}
+          <span className="status-spacer" />
+          {activeSession?.kind === "ssh" && activeTab && (activeSession.forwards?.length ?? 0) > 0 && (
+            <button className="status-toggle" onClick={() => setShowForwards(true)} title="端口转发">
+              转发 {activeSession.forwards.length}
+            </button>
+          )}
+          {activeTab?.status === "open" &&
+            activeSession &&
+            (activeSession.kind === "ssh" || activeSession.kind === "local") && (
+              <>
+                <span className="sep status-clock-sep" />
+                <ServerClock
+                  termId={activeTab.id}
+                  kind={activeSession.kind}
+                  status={activeTab.status}
+                />
+              </>
+            )}
+          {activeTab?.status === "open" && (
+            <>
+              <span className="sep status-res-sep" />
+              <ResourceMonitor />
+            </>
+          )}
+          <span className="sep status-encoding-sep" />
+          <span className="status-encoding">UTF-8</span>
+          <span className="sep status-tab-sep" />
+          <span className="status-tabcount">{tabs.length} 个标签</span>
+        </div>
+      </div>
+
+      {editing && (
+        <SessionDialog
+          initial={editing === "new" ? null : editing}
+          groups={groups}
+          sessions={sessions}
+          onSave={saveSession}
+          onClose={() => setEditing(null)}
+        />
+      )}
+
+      {showCommands &&
+        activeTab &&
+        activeSession &&
+        (activeSession.kind === "ssh" || activeSession.kind === "local") && (
+          <CommandSheet
+            termId={activeTab.id}
+            flavor={flavorOfSession(
+              activeSession.kind,
+              activeTab.shell,
+              activeSession.shell,
+            )}
+            onInsert={(text) => {
+              const termId = activeTab.id;
+              setShowCommands(false);
+              toast(`已插入：${text.trim()}`, "ok");
+              window.setTimeout(() => {
+                window.dispatchEvent(
+                  new CustomEvent("acshell:terminal-insert", {
+                    detail: { termId, text },
+                  }),
+                );
+              }, 40);
+            }}
+            onClose={() => setShowCommands(false)}
+          />
+        )}
+
+      {ask && ask.mode === "vnc" ? (
+        <VncCredDialog
+          session={ask.session}
+          types={ask.types}
+          onSubmit={(creds, remember) => {
+            const session = ask.session;
+            if (remember) {
+              saveRememberedSecret(session.id, creds.password ?? "", creds.username);
+            } else {
+              api.secretDelete(session.id).catch(() => {});
+            }
+            const resolve = ask.resolve;
+            setAsk(null);
+            resolve(creds);
+          }}
+          onClose={() => {
+            const resolve = ask.resolve;
+            setAsk(null);
+            resolve(null);
+          }}
+        />
+      ) : ask && ask.mode === "rdp" ? (
+        <RdpCredDialog
+          session={ask.session}
+          error={askError}
+          onSubmit={(creds) => {
+            const session = ask.session;
+            if (creds.remember) {
+              saveRememberedSecret(session.id, creds.password, creds.username);
+            } else {
+              api.secretDelete(session.id).catch(() => {});
+            }
+            // 用户名可能改成了 DOMAIN\user，同步回会话配置方便下次预填
+            if (creds.username && creds.username !== session.user) {
+              api
+                .saveSession({ ...session, user: creds.username })
+                .then(setSessions)
+                .catch(() => {});
+            }
+            setAsk(null);
+            setAskError(undefined);
+            spawnTab(session, {
+              password: creds.password,
+              username: creds.username,
+            });
+          }}
+          onClose={() => {
+            setAsk(null);
+            setAskError(undefined);
+          }}
+        />
+      ) : ask ? (
+        <PromptDialog
+          title={
+            ask.mode === "password"
+              ? `登录 ${ask.session.user || "root"}@${ask.session.host}`
+              : "私钥口令"
+          }
+          label={ask.mode === "password" ? "密码" : "私钥口令"}
+          placeholder={ask.mode === "password" ? "输入登录密码" : "输入私钥口令"}
+          password
+          busy={askBusy}
+          error={askError}
+          remember={askRemember}
+          onRememberChange={ask.mode === "password" ? setAskRemember : undefined}
+          hint={
+            ask.mode === "password"
+              ? "勾选后密码会加密保存在本机，下次连接无需再次输入；认证失败会自动清除。"
+              : undefined
+          }
+          confirmText="连接"
+          onSubmit={submitCredential}
+          onClose={() => {
+            setAsk(null);
+            setAskError(undefined);
+          }}
+        />
+      ) : null}
+
+      {deleting && (
+        <ConfirmDialog
+          title="删除连接"
+          message={
+            <>
+              确定删除「{deleting.name}」吗？
+              <div className="hint">只删除本地配置，不影响服务器上的任何内容。</div>
+            </>
+          }
+          onConfirm={async () => {
+            try {
+              const list = await api.deleteSession(deleting.id);
+              setSessions(list);
+              // 关掉引用该会话的标签，避免出现空标签
+              tabsRef.current
+                .filter((t) => t.sessionId === deleting.id)
+                .forEach((t) => closeTab(t.id));
+              toast(`已删除「${deleting.name}」`, "ok");
+            } catch (e) {
+              toast(errText(e), "error");
+            }
+            setDeleting(null);
+          }}
+          onClose={() => setDeleting(null)}
+        />
+      )}
+
+      {showForwards && activeTab && activeSession && (
+        <ForwardDialog
+          termId={activeTab.id}
+          session={activeSession}
+          onToast={toast}
+          onClose={() => setShowForwards(false)}
+        />
+      )}
+
+      {showKnownHosts && (
+        <KnownHostsDialog onClose={() => setShowKnownHosts(false)} onToast={toast} />
+      )}
+
+      {showAbout && <AboutDialog onClose={() => setShowAbout(false)} />}
+
+      <div className="toasts">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.tone}`}>
+            {t.text}
+          </div>
+        ))}
+      </div>
+
+      <ContextMenuHost />
+    </div>
+  );
+}

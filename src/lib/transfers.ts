@@ -1,0 +1,224 @@
+import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import type { TransferEvent } from "../types";
+import { api, errText } from "./api";
+
+export interface TransferItem {
+  id: string;
+  termId: string;
+  kind: "upload" | "download";
+  name: string;
+  status: "queued" | "running" | "done" | "error" | "cancelled";
+  bytes: number;
+  total: number;
+  message?: string | null;
+  /** 上传：本地源路径；下载：远端源路径 */
+  source: string;
+  /** 上传：远端目标目录；下载：本地目标文件/目录 */
+  target: string;
+  remotePath?: string;
+  startedAt?: number;
+  finishedAt?: number;
+  cancelRequested?: boolean;
+}
+
+export const MAX_CONCURRENT = 3;
+/** 单文件内部并发分块流数量（与后端 sftp.rs 保持一致，仅用于界面提示） */
+export const FILE_STREAMS = 4;
+let items: TransferItem[] = [];
+let running = 0;
+const listeners = new Set<() => void>();
+let bridge: Promise<void> | null = null;
+
+function notify() {
+  for (const l of listeners) l();
+}
+
+function subscribe(fn: () => void) {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
+
+export function useTransfers(termId?: string): TransferItem[] {
+  const [snap, setSnap] = useState<TransferItem[]>(() => items.slice());
+  useEffect(() => {
+    setSnap(items.slice());
+    return subscribe(() => setSnap(items.slice()));
+  }, []);
+  return termId ? snap.filter((t) => t.termId === termId) : snap;
+}
+
+function ensureBridge(): Promise<void> {
+  if (!bridge) {
+    bridge = listen<TransferEvent>("sftp://transfer", (e) => {
+      const p = e.payload;
+      const item = items.find((i) => i.id === p.id);
+      if (!item) return;
+      item.bytes = p.bytes ?? item.bytes;
+      if (p.total) item.total = p.total;
+      if (p.state === "start" || p.state === "progress") {
+        if (item.status === "queued") item.status = "running";
+      } else if (p.state === "done") {
+        item.status = "done";
+        item.bytes = Math.max(item.bytes, item.total);
+        item.total = Math.max(item.bytes, item.total);
+        item.finishedAt = Date.now();
+      } else if (p.state === "cancelled") {
+        item.status = "cancelled";
+        item.finishedAt = Date.now();
+      } else if (p.state === "error") {
+        item.status = "error";
+        item.message = p.message || "传输失败";
+        item.finishedAt = Date.now();
+      }
+      notify();
+    }).then(() => undefined);
+  }
+  return bridge;
+}
+
+export function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "";
+  if (seconds < 60) return `${Math.ceil(seconds)} 秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分 ${Math.ceil(seconds % 60)} 秒`;
+  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`;
+}
+
+async function run(item: TransferItem) {
+  if (item.cancelRequested) {
+    item.status = "cancelled";
+    item.finishedAt = Date.now();
+    running--;
+    notify();
+    pump();
+    return;
+  }
+  item.status = "running";
+  item.startedAt = Date.now();
+  notify();
+  const status = () => item.status as TransferItem["status"];
+  try {
+    if (item.kind === "upload") {
+      const remote = await api.sftpUpload(item.termId, item.id, item.source, item.target);
+      item.remotePath = remote;
+    } else {
+      await api.sftpDownload(item.termId, item.id, item.source, item.target);
+    }
+    if (status() !== "cancelled") {
+      item.status = "done";
+      item.bytes = Math.max(item.bytes, item.total);
+      item.total = Math.max(item.bytes, item.total);
+      item.finishedAt = Date.now();
+    }
+  } catch (e) {
+    if (status() !== "done" && status() !== "cancelled") {
+      if (item.cancelRequested) {
+        item.status = "cancelled";
+      } else {
+        item.status = "error";
+        item.message = errText(e);
+      }
+      item.finishedAt = Date.now();
+    }
+  } finally {
+    running--;
+    notify();
+    pump();
+  }
+}
+
+function pump() {
+  while (running < MAX_CONCURRENT) {
+    // 先占位为 running 再异步发起，避免同一批入队的任务被重复选中
+    const next = items.find((i) => i.status === "queued");
+    if (!next) return;
+    next.status = "running";
+    running++;
+    // 等事件桥接就绪再发起调用，避免错过进度事件
+    ensureBridge()
+      .then(() => run(next))
+      .catch((e) => {
+        running--;
+        next.status = "error";
+        next.message = errText(e);
+        next.finishedAt = Date.now();
+        notify();
+        pump();
+      });
+  }
+}
+
+function addItem(
+  kind: "upload" | "download",
+  termId: string,
+  name: string,
+  source: string,
+  target: string,
+): TransferItem {
+  ensureBridge().catch(() => {});
+  const item: TransferItem = {
+    id: `xfer_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`,
+    termId,
+    kind,
+    name,
+    status: "queued",
+    bytes: 0,
+    total: 0,
+    source,
+    target,
+  };
+  items = [...items, item];
+  notify();
+  pump();
+  return item;
+}
+
+export function enqueueUpload(termId: string, local: string, remoteDir: string) {
+  const name = local.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || local;
+  return addItem("upload", termId, name, local, remoteDir);
+}
+
+export function enqueueDownload(termId: string, remote: string, local: string) {
+  const name = remote.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || remote;
+  return addItem("download", termId, name, remote, local);
+}
+
+export function cancelTransfer(id: string) {
+  const item = items.find((i) => i.id === id);
+  if (!item) return;
+  if (item.status === "queued") {
+    item.status = "cancelled";
+    item.finishedAt = Date.now();
+    notify();
+    return;
+  }
+  if (item.status === "running") {
+    item.cancelRequested = true;
+    api.sftpCancel(id).catch(() => {});
+    notify();
+  }
+}
+
+export function retryTransfer(id: string) {
+  const old = items.find((i) => i.id === id);
+  if (!old) return;
+  items = items.filter((i) => i.id !== id);
+  addItem(old.kind, old.termId, old.name, old.source, old.target);
+}
+
+export function removeTransfer(id: string) {
+  const item = items.find((i) => i.id === id);
+  if (!item || item.status === "running" || item.status === "queued") return;
+  items = items.filter((i) => i.id !== id);
+  notify();
+}
+
+export function clearFinishedTransfers(termId?: string) {
+  items = items.filter((i) => {
+    if (termId && i.termId !== termId) return true;
+    return i.status === "queued" || i.status === "running";
+  });
+  notify();
+}

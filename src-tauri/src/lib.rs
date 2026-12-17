@@ -1,0 +1,159 @@
+mod commands;
+pub mod forward;
+pub mod localfs;
+pub mod model;
+pub mod pty;
+pub mod rdp;
+pub mod secrets;
+pub mod sftp;
+pub mod ssh;
+pub mod stats;
+pub mod sshconfig;
+mod state;
+mod store;
+pub mod vnc;
+
+use tauri::Manager;
+
+use state::AppState;
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            migrate_legacy_data(&dir);
+            std::fs::create_dir_all(&dir)?;
+            app.manage(AppState::load(dir));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::sessions_all,
+            commands::session_save,
+            commands::session_delete,
+            commands::sessions_reorder,
+            commands::sessions_export,
+            commands::sessions_import,
+            commands::secret_get,
+            commands::secret_save,
+            commands::secret_delete,
+            commands::client_stats,
+            commands::server_time,
+            commands::shell_commands,
+            commands::known_hosts_all,
+            commands::known_hosts_forget,
+            commands::ssh_config_import,
+            commands::terminal_open,
+            commands::terminal_write,
+            commands::terminal_resize,
+            commands::terminal_close,
+            commands::forward_list,
+            commands::forward_start,
+            commands::forward_stop,
+            commands::vnc_start,
+            commands::vnc_stop,
+            commands::rdp_start,
+            commands::rdp_stop,
+            commands::sftp_list,
+            commands::sftp_home,
+            commands::sftp_download,
+            commands::sftp_upload,
+            commands::sftp_cancel,
+            commands::sftp_mkdir,
+            commands::sftp_rename,
+            commands::sftp_remove,
+            commands::sftp_create_file,
+            commands::sftp_read_text,
+            commands::sftp_write_text,
+            commands::sftp_sha256,
+            commands::sftp_stat,
+            commands::sftp_accounts,
+            commands::sftp_set_perms,
+            commands::sftp_set_owner,
+            commands::sftp_copy,
+            commands::sftp_move,
+            commands::sftp_compress,
+            commands::sftp_extract,
+            commands::local_home,
+            commands::local_list,
+            commands::local_mkdir,
+            commands::local_rename,
+            commands::local_remove,
+            commands::local_import,
+            commands::local_export,
+            commands::local_create_file,
+            commands::local_open,
+            commands::local_reveal,
+            commands::local_read_text,
+            commands::local_write_text,
+            commands::local_sha256,
+            commands::local_stat,
+            commands::local_accounts,
+            commands::local_set_perms,
+            commands::local_set_owner,
+            commands::local_copy,
+            commands::local_move,
+            commands::local_compress,
+            commands::local_extract,
+        ])
+        .run(tauri::generate_context!())
+        .expect("AcShell 启动失败");
+}
+
+
+/// 旧名称时期的数据目录标识，仅用于首次启动时迁移会话与凭据。
+const LEGACY_APP_ID: &str = "cn.moshu.terminal";
+
+/// 改名后数据目录变为 `cn.aclles.acshell`。旧目录存在且新目录尚无会话时，
+/// 把会话、已知主机与凭据复制过来，避免升级后丢失已有连接。
+fn migrate_legacy_data(dir: &std::path::Path) {
+    if dir.join("sessions.json").exists() {
+        return;
+    }
+    let Some(old) = dir.parent().map(|parent| parent.join(LEGACY_APP_ID)) else {
+        return;
+    };
+    if !old.is_dir() {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("[acshell] 创建数据目录失败：{e}");
+        return;
+    }
+    for name in ["sessions.json", "known_hosts.json", "credentials.enc", "credentials.key"] {
+        let src = old.join(name);
+        let dst = dir.join(name);
+        if !src.is_file() || dst.exists() {
+            continue;
+        }
+        if let Err(e) = std::fs::copy(&src, &dst) {
+            eprintln!("[acshell] 迁移旧数据 {name} 失败：{e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_data_once() {
+        let root = std::env::temp_dir().join(format!("acshell-migrate-{}", uuid::Uuid::new_v4()));
+        let old = root.join(LEGACY_APP_ID);
+        let new = root.join("cn.aclles.acshell");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("sessions.json"), "[]").unwrap();
+        std::fs::write(old.join("credentials.enc"), "secret").unwrap();
+
+        migrate_legacy_data(&new);
+        assert_eq!(std::fs::read_to_string(new.join("sessions.json")).unwrap(), "[]");
+        assert_eq!(std::fs::read_to_string(new.join("credentials.enc")).unwrap(), "secret");
+
+        // 新目录已有数据后不再覆盖
+        std::fs::write(old.join("sessions.json"), "[1]").unwrap();
+        migrate_legacy_data(&new);
+        assert_eq!(std::fs::read_to_string(new.join("sessions.json")).unwrap(), "[]");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
