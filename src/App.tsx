@@ -1,4 +1,13 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Sidebar } from "./components/Sidebar";
 import { TerminalPane } from "./components/TerminalPane";
@@ -11,6 +20,7 @@ import { RdpCredDialog } from "./components/RdpCredDialog";
 import { ResourceMonitor } from "./components/ResourceMonitor";
 import { ServerClock } from "./components/ServerClock";
 import { CommandSheet } from "./components/CommandSheet";
+import { TabSwitcher } from "./components/TabSwitcher";
 import { KnownHostsDialog } from "./components/KnownHostsDialog";
 import { AboutDialog } from "./components/AboutDialog";
 import { ConfirmDialog, PromptDialog } from "./components/Modal";
@@ -23,11 +33,14 @@ import {
 } from "./components/ContextMenu";
 import {
   IconBook,
+  IconChevron,
   IconClose,
   IconFolder,
   IconPlus,
+  IconScrollRow,
   IconShield,
   IconTerminal,
+  IconWrap,
 } from "./components/Icons";
 import { api, errText } from "./lib/api";
 import { initBus } from "./lib/bus";
@@ -42,6 +55,7 @@ import type {
 } from "./types";
 import { emptySession } from "./types";
 import { sessionSubtitle } from "./lib/format";
+import { tabDisplayNames } from "./lib/tabs";
 
 // noVNC 体积较大，且只在打开 VNC 标签时才需要
 const VncPane = lazy(() =>
@@ -66,6 +80,8 @@ type AskState =
 
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = IS_MAC ? "⌘" : "Ctrl+";
+type TabLayout = "scroll" | "wrap";
+const TAB_LAYOUT_KEY = "acshell.tabLayout";
 
 /** 把剪贴板文本插到输入框 / 可编辑区域的光标处，并触发 React 的 onChange。 */
 function insertIntoEditable(el: HTMLElement, text: string) {
@@ -148,6 +164,19 @@ export default function App() {
   const [showCommands, setShowCommands] = useState(false);
   const [showForwards, setShowForwards] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [tabLayout, setTabLayout] = useState<TabLayout>(() => {
+    try {
+      return localStorage.getItem(TAB_LAYOUT_KEY) === "wrap" ? "wrap" : "scroll";
+    } catch {
+      return "scroll";
+    }
+  });
+  const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
+  const [tabScroll, setTabScroll] = useState({
+    left: false,
+    right: false,
+    overflow: false,
+  });
 
   const tabsRef = useRef<Tab[]>([]);
   tabsRef.current = tabs;
@@ -155,6 +184,9 @@ export default function App() {
   activeRef.current = activeId;
   const sessionsRef = useRef<Session[]>([]);
   sessionsRef.current = sessions;
+  const tabbarRef = useRef<HTMLDivElement>(null);
+  const tabElsRef = useRef(new Map<string, HTMLDivElement>());
+  const tabNames = useMemo(() => tabDisplayNames(tabs), [tabs]);
 
   const toast = useCallback((text: string, tone: Toast["tone"] = "info") => {
     const id = crypto.randomUUID();
@@ -207,6 +239,87 @@ export default function App() {
     setTabs([]);
     setActiveId(null);
   }, []);
+
+  const selectTab = useCallback((id: string) => {
+    setActiveId(id);
+    setTabSwitcherOpen(false);
+  }, []);
+
+  const cycleTab = useCallback((dir: 1 | -1) => {
+    const list = tabsRef.current;
+    if (list.length < 2) return;
+    const idx = list.findIndex((t) => t.id === activeRef.current);
+    const next =
+      idx < 0 ? (dir > 0 ? 0 : list.length - 1) : (idx + dir + list.length) % list.length;
+    setActiveId(list[next].id);
+    setTabSwitcherOpen(false);
+  }, []);
+
+  const selectTabByIndex = useCallback((index: number) => {
+    const tab = tabsRef.current[index];
+    if (!tab) return;
+    setActiveId(tab.id);
+    setTabSwitcherOpen(false);
+  }, []);
+
+  const scrollTabs = useCallback((dir: 1 | -1) => {
+    const el = tabbarRef.current;
+    if (!el) return;
+    el.scrollBy({
+      left: dir * Math.max(180, el.clientWidth * 0.6),
+      behavior: "smooth",
+    });
+  }, []);
+
+  const syncTabScroll = useCallback(() => {
+    const el = tabbarRef.current;
+    if (!el) return;
+    const max = Math.max(0, el.scrollWidth - el.clientWidth);
+    const overflow = max > 2;
+    const left = overflow && el.scrollLeft > 2;
+    const right = overflow && el.scrollLeft < max - 2;
+    setTabScroll((prev) =>
+      prev.left === left && prev.right === right && prev.overflow === overflow
+        ? prev
+        : { left, right, overflow },
+    );
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(TAB_LAYOUT_KEY, tabLayout);
+    } catch {
+      // 忽略禁用本地存储的情况
+    }
+  }, [tabLayout]);
+
+  useLayoutEffect(() => {
+    syncTabScroll();
+  }, [tabs, tabLayout, syncTabScroll]);
+
+  useEffect(() => {
+    const el = tabbarRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(syncTabScroll);
+    observer.observe(el);
+    window.addEventListener("resize", syncTabScroll);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", syncTabScroll);
+    };
+  }, [syncTabScroll, tabLayout]);
+
+  // 切换 / 新建窗口后确保当前标签滚动到可见区域
+  useEffect(() => {
+    if (!activeId) return;
+    tabElsRef.current
+      .get(activeId)
+      ?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+  }, [activeId, tabLayout, tabs.length]);
+
+  useEffect(() => {
+    if (tabs.length === 0 && tabSwitcherOpen) setTabSwitcherOpen(false);
+  }, [tabs.length, tabSwitcherOpen]);
 
   const openEditor = useCallback((target: Session | "new") => {
     setShowForwards(false);
@@ -591,21 +704,66 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const consume = () => {
+        e.preventDefault();
+        e.stopPropagation();
+      };
+
+      // Ctrl+Tab / Ctrl+Shift+Tab：在所有平台循环切换窗口
+      if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Tab") {
+        consume();
+        cycleTab(e.shiftKey ? -1 : 1);
+        return;
+      }
+
+      // macOS 习惯：⌘⇧] / ⌘⇧[ 切换窗口
+      if (
+        IS_MAC &&
+        e.metaKey &&
+        e.shiftKey &&
+        (e.code === "BracketRight" || e.code === "BracketLeft")
+      ) {
+        consume();
+        cycleTab(e.code === "BracketRight" ? 1 : -1);
+        return;
+      }
+
+      // Windows / Linux 用 Alt+1–9，macOS 用 ⌘1–9 直达指定窗口
+      const jumpModifier = IS_MAC
+        ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey
+        : e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey;
+      if (jumpModifier) {
+        const digit = /^[1-9]$/.test(e.key)
+          ? Number(e.key)
+          : /^Digit[1-9]$/.test(e.code)
+            ? Number(e.code.slice(5))
+            : 0;
+        if (digit > 0) {
+          consume();
+          selectTabByIndex(digit - 1);
+          return;
+        }
+      }
+
       // 避免抢占 shell 的 Ctrl+T / Ctrl+W（粘贴、删词）
       const meta = IS_MAC ? e.metaKey : e.ctrlKey && e.shiftKey;
       if (!meta) return;
       const k = e.key.toLowerCase();
       if (k === "t") {
-        e.preventDefault();
+        consume();
         openEditor("new");
       } else if (k === "w") {
-        e.preventDefault();
+        consume();
         if (activeRef.current) closeTab(activeRef.current);
+      } else if (k === "o" && e.shiftKey) {
+        consume();
+        if (tabsRef.current.length > 0) setTabSwitcherOpen((open) => !open);
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [closeTab, openEditor]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [closeTab, cycleTab, openEditor, selectTabByIndex]);
 
   // 全局接管右键：屏蔽 WebView 自带的「另存为 / 重新加载 / 检查」，
   // 各组件会用更实用的专属菜单并调用 preventDefault，这里只兜底输入框与普通文本。
@@ -645,101 +803,192 @@ export default function App() {
       />
 
       <div className="main">
-        <div className="tabbar-row">
-          <div className="tabbar">
-            {tabs.map((t, tabIndex) => (
-              <div
-                key={t.id}
-                className={`tab ${t.id === activeId ? "active" : ""}`}
-                onClick={() => setActiveId(t.id)}
-                onAuxClick={(e) => {
-                  if (e.button === 1) closeTab(t.id);
-                }}
-                onContextMenu={(e) => {
-                  const s = sessions.find((x) => x.id === t.sessionId);
-                  const isSsh = s?.kind === "ssh";
-                  const isLocal = s?.kind === "local";
-                  const isFiles = isSsh || isLocal;
-                  openContextMenu(
-                    e,
-                    [
-                      {
-                        label: "关闭标签",
-                        shortcut: IS_MAC ? "⌘W" : "Ctrl+Shift+W",
-                        onSelect: () => closeTab(t.id),
-                      },
-                      {
-                        label: "关闭其他标签",
-                        disabled: tabs.length < 2,
-                        onSelect: () => closeOtherTabs(t.id),
-                      },
-                      {
-                        label: "关闭右侧标签",
-                        disabled: tabIndex === tabs.length - 1,
-                        onSelect: () => closeTabsRight(t.id),
-                      },
-                      { separator: true },
-                      {
-                        label: "重新连接",
-                        disabled: t.status === "open" || t.status === "connecting",
-                        onSelect: () => retryTab(t.id),
-                      },
-                      {
-                        label: t.showSftp
-                          ? "收起文件面板"
-                          : isSsh
-                            ? "打开 SFTP 文件面板"
-                            : "打开本机文件面板",
-                        disabled: !isFiles,
-                        onSelect: () => patchTab(t.id, { showSftp: !t.showSftp }),
-                      },
-                      {
-                        label: "常用命令速查",
-                        disabled: !isFiles,
-                        onSelect: () => {
-                          setActiveId(t.id);
-                          setShowCommands(true);
-                        },
-                      },
-                      { separator: true },
-                      {
-                        label: "复制标签名称",
-                        onSelect: () => copyToClipboard(t.title, toast),
-                      },
-                      {
-                        label: "关闭全部标签",
-                        danger: true,
-                        disabled: tabs.length === 0,
-                        onSelect: closeAllTabs,
-                      },
-                    ],
-                    {
-                      title: t.title,
-                      note: s && s.kind !== "local"
-                        ? `${s.user ? `${s.user}@` : ""}${s.host}:${s.port}`
-                        : undefined,
-                    },
-                  );
-                }}
-                title={t.error || t.title}
-              >
-                <span className={`tab-dot ${t.status}`} />
-                <span className="tab-title">{t.title}</span>
-                <button
-                  className="tab-close"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    closeTab(t.id);
+        <div className="tabbar-row" data-layout={tabLayout}>
+          <div
+            ref={tabbarRef}
+            className={`tabbar ${tabLayout === "wrap" ? "wrap" : "scroll"}`}
+            onScroll={syncTabScroll}
+            onWheel={(e) => {
+              if (tabLayout !== "scroll") return;
+              const el = e.currentTarget;
+              if (el.scrollWidth <= el.clientWidth) return;
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) el.scrollLeft += e.deltaY;
+            }}
+          >
+            {tabs.map((t, tabIndex) => {
+              const name = tabNames.get(t.id) ?? {
+                label: t.title,
+                base: t.title,
+                ordinal: null,
+                total: 1,
+              };
+              return (
+                <div
+                  key={t.id}
+                  ref={(el) => {
+                    if (el) tabElsRef.current.set(t.id, el);
+                    else tabElsRef.current.delete(t.id);
                   }}
+                  className={`tab ${t.id === activeId ? "active" : ""}`}
+                  onClick={() => selectTab(t.id)}
+                  onAuxClick={(e) => {
+                    if (e.button === 1) closeTab(t.id);
+                  }}
+                  onContextMenu={(e) => {
+                    const s = sessions.find((x) => x.id === t.sessionId);
+                    const isSsh = s?.kind === "ssh";
+                    const isLocal = s?.kind === "local";
+                    const isFiles = isSsh || isLocal;
+                    openContextMenu(
+                      e,
+                      [
+                        {
+                          label: "关闭窗口",
+                          shortcut: IS_MAC ? "⌘W" : "Ctrl+Shift+W",
+                          onSelect: () => closeTab(t.id),
+                        },
+                        {
+                          label: "关闭其他窗口",
+                          disabled: tabs.length < 2,
+                          onSelect: () => closeOtherTabs(t.id),
+                        },
+                        {
+                          label: "关闭右侧窗口",
+                          disabled: tabIndex === tabs.length - 1,
+                          onSelect: () => closeTabsRight(t.id),
+                        },
+                        { separator: true },
+                        {
+                          label: "重新连接",
+                          disabled: t.status === "open" || t.status === "connecting",
+                          onSelect: () => retryTab(t.id),
+                        },
+                        {
+                          label: t.showSftp
+                            ? "收起文件面板"
+                            : isSsh
+                              ? "打开 SFTP 文件面板"
+                              : "打开本机文件面板",
+                          disabled: !isFiles,
+                          onSelect: () => patchTab(t.id, { showSftp: !t.showSftp }),
+                        },
+                        {
+                          label: "常用命令速查",
+                          disabled: !isFiles,
+                          onSelect: () => {
+                            setActiveId(t.id);
+                            setShowCommands(true);
+                          },
+                        },
+                        { separator: true },
+                        {
+                          label: "复制窗口名称",
+                          onSelect: () => copyToClipboard(name.label, toast),
+                        },
+                        {
+                          label: "关闭全部窗口",
+                          danger: true,
+                          disabled: tabs.length === 0,
+                          onSelect: closeAllTabs,
+                        },
+                      ],
+                      {
+                        title: name.label,
+                        note: s && s.kind !== "local"
+                          ? `${s.user ? `${s.user}@` : ""}${s.host}:${s.port}`
+                          : undefined,
+                      },
+                    );
+                  }}
+                  title={t.error || name.label}
                 >
-                  <IconClose size={12} />
-                </button>
-              </div>
-            ))}
+                  <span className={`tab-dot ${t.status}`} />
+                  <span className="tab-title">
+                    <span className="tab-title-text">{name.base}</span>
+                    {name.ordinal != null && (
+                      <span className="tab-seq" aria-label={`同名窗口序号 ${name.ordinal}`}>
+                        {name.ordinal}
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    className="tab-close"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTab(t.id);
+                    }}
+                  >
+                    <IconClose size={12} />
+                  </button>
+                </div>
+              );
+            })}
             <button className="tab-plus" title={IS_MAC ? "新建连接 (⌘T)" : "新建连接 (Ctrl+Shift+T)"} onClick={() => openEditor("new")}>
               <IconPlus size={15} />
             </button>
           </div>
+          {tabs.length > 0 && (
+            <div className="tabbar-controls">
+              {tabLayout === "scroll" && tabScroll.overflow && (
+                <>
+                  <button
+                    type="button"
+                    className="tabbar-scroll flip"
+                    disabled={!tabScroll.left}
+                    onClick={() => scrollTabs(-1)}
+                    title="向左滚动窗口"
+                    aria-label="向左滚动窗口"
+                  >
+                    <IconChevron size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="tabbar-scroll"
+                    disabled={!tabScroll.right}
+                    onClick={() => scrollTabs(1)}
+                    title="向右滚动窗口"
+                    aria-label="向右滚动窗口"
+                  >
+                    <IconChevron size={13} />
+                  </button>
+                </>
+              )}
+              <TabSwitcher
+                tabs={tabs}
+                activeId={activeId}
+                names={tabNames}
+                sessions={sessions}
+                open={tabSwitcherOpen}
+                onOpenChange={setTabSwitcherOpen}
+                onSelect={selectTab}
+                onClose={closeTab}
+              />
+              <button
+                type="button"
+                className="tabbar-mode"
+                onClick={() =>
+                  setTabLayout((mode) => (mode === "wrap" ? "scroll" : "wrap"))
+                }
+                title={
+                  tabLayout === "wrap"
+                    ? "切换为单行横向滚动显示"
+                    : "切换为多行换行显示窗口名"
+                }
+                aria-label={
+                  tabLayout === "wrap"
+                    ? "切换为单行横向滚动显示"
+                    : "切换为多行换行显示窗口名"
+                }
+              >
+                {tabLayout === "wrap" ? (
+                  <IconScrollRow size={14} />
+                ) : (
+                  <IconWrap size={14} />
+                )}
+                <span>{tabLayout === "wrap" ? "单行" : "多行"}</span>
+              </button>
+            </div>
+          )}
           {(activeSession?.kind === "ssh" || activeSession?.kind === "local") &&
             activeTab && (
               <div className="tabbar-tools">
@@ -986,7 +1235,7 @@ export default function App() {
           <span className="sep status-encoding-sep" />
           <span className="status-encoding">UTF-8</span>
           <span className="sep status-tab-sep" />
-          <span className="status-tabcount">{tabs.length} 个标签</span>
+          <span className="status-tabcount">{tabs.length} 个窗口</span>
         </div>
       </div>
 

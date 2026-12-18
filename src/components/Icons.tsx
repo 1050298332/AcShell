@@ -131,6 +131,29 @@ export const IconChevron = (p: P) => (
   </svg>
 );
 
+export const IconWindows = (p: P) => (
+  <svg {...base(p)}>
+    <rect x="3" y="4" width="7.5" height="7" rx="1.5" />
+    <rect x="13.5" y="4" width="7.5" height="7" rx="1.5" />
+    <rect x="3" y="13" width="7.5" height="7" rx="1.5" />
+    <rect x="13.5" y="13" width="7.5" height="7" rx="1.5" />
+  </svg>
+);
+
+export const IconWrap = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M4 6h16M4 12h10a3 3 0 0 1 0 6H9" />
+    <path d="m12 15-3 3 3 3" />
+  </svg>
+);
+
+export const IconScrollRow = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M7 12h10" />
+    <path d="m10 8-4 4 4 4M14 8l4 4-4 4" />
+  </svg>
+);
+
 export const IconSearch = (p: P) => (
   <svg {...base(p)}>
     <circle cx="11" cy="11" r="7" />
