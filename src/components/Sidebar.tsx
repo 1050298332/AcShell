@@ -41,6 +41,49 @@ function canDropInto(dragged: Session, targetGroup: string): boolean {
   return dragged.kind !== "local";
 }
 
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+const COLLAPSE_SHORTCUT = IS_MAC ? "⌘B" : "Ctrl+Shift+B";
+
+export function BrandMark({ className = "brand-mark" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 1024 1024" aria-hidden>
+      <defs>
+        <linearGradient id="brandGrad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="1024">
+          <stop offset="0%" stopColor="#5ef0c8" />
+          <stop offset="100%" stopColor="#18aa8c" />
+        </linearGradient>
+      </defs>
+      <rect width="1024" height="1024" rx="210" fill="#0c1118" />
+      <rect
+        x="34"
+        y="34"
+        width="956"
+        height="956"
+        rx="184"
+        fill="none"
+        stroke="#3cdcb2"
+        strokeOpacity="0.35"
+        strokeWidth="8"
+      />
+      <path
+        d="M356 340 L556 512 L356 684"
+        fill="none"
+        stroke="url(#brandGrad)"
+        strokeWidth="52"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M624 700 H772"
+        fill="none"
+        stroke="url(#brandGrad)"
+        strokeWidth="52"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 export function Sidebar({
   sessions,
   activeSessionId,
@@ -56,6 +99,7 @@ export function Sidebar({
   onKnownHosts,
   onAbout,
   onToast,
+  onCollapse,
 }: {
   sessions: Session[];
   activeSessionId: string | null;
@@ -71,6 +115,7 @@ export function Sidebar({
   onKnownHosts: () => void;
   onAbout: () => void;
   onToast: (text: string, tone?: "info" | "ok" | "error") => void;
+  onCollapse: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [dragId, setDragId] = useState<string | null>(null);
@@ -273,45 +318,20 @@ export function Sidebar({
   return (
     <aside className="sidebar">
       <div className="brand">
-        <svg className="brand-mark" viewBox="0 0 1024 1024" aria-hidden>
-          <defs>
-            <linearGradient id="brandGrad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="1024">
-              <stop offset="0%" stopColor="#5ef0c8" />
-              <stop offset="100%" stopColor="#18aa8c" />
-            </linearGradient>
-          </defs>
-          <rect width="1024" height="1024" rx="210" fill="#0c1118" />
-          <rect
-            x="34"
-            y="34"
-            width="956"
-            height="956"
-            rx="184"
-            fill="none"
-            stroke="#3cdcb2"
-            strokeOpacity="0.35"
-            strokeWidth="8"
-          />
-          <path
-            d="M356 340 L556 512 L356 684"
-            fill="none"
-            stroke="url(#brandGrad)"
-            strokeWidth="52"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-          <path
-            d="M624 700 H772"
-            fill="none"
-            stroke="url(#brandGrad)"
-            strokeWidth="52"
-            strokeLinecap="round"
-          />
-        </svg>
-        <div>
+        <BrandMark />
+        <div className="brand-text">
           <div className="brand-title">AcShell</div>
           <div className="brand-sub">艾壳终端</div>
         </div>
+        <button
+          type="button"
+          className="brand-collapse"
+          onClick={onCollapse}
+          title={`收起侧边栏（${COLLAPSE_SHORTCUT}）`}
+          aria-label="收起侧边栏"
+        >
+          <IconChevron size={14} />
+        </button>
       </div>
 
       <div className="side-actions">

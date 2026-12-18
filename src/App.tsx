@@ -9,7 +9,7 @@ import {
   useState,
 } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { Sidebar } from "./components/Sidebar";
+import { BrandMark, Sidebar } from "./components/Sidebar";
 import { TerminalPane } from "./components/TerminalPane";
 import { SftpPanel } from "./components/SftpPanel";
 import { LocalFilesPanel } from "./components/LocalFilesPanel";
@@ -82,6 +82,7 @@ const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = IS_MAC ? "⌘" : "Ctrl+";
 type TabLayout = "scroll" | "wrap";
 const TAB_LAYOUT_KEY = "acshell.tabLayout";
+const SIDEBAR_OPEN_KEY = "acshell.sidebar.open";
 
 /** 把剪贴板文本插到输入框 / 可编辑区域的光标处，并触发 React 的 onChange。 */
 function insertIntoEditable(el: HTMLElement, text: string) {
@@ -172,6 +173,13 @@ export default function App() {
     }
   });
   const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_OPEN_KEY) !== "0";
+    } catch {
+      return true;
+    }
+  });
   const [tabScroll, setTabScroll] = useState({
     left: false,
     right: false,
@@ -292,6 +300,14 @@ export default function App() {
       // 忽略禁用本地存储的情况
     }
   }, [tabLayout]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_OPEN_KEY, sidebarOpen ? "1" : "0");
+    } catch {
+      // 忽略禁用本地存储的情况
+    }
+  }, [sidebarOpen]);
 
   useLayoutEffect(() => {
     syncTabScroll();
@@ -756,6 +772,9 @@ export default function App() {
       } else if (k === "w") {
         consume();
         if (activeRef.current) closeTab(activeRef.current);
+      } else if (k === "b") {
+        consume();
+        setSidebarOpen((open) => !open);
       } else if (k === "o" && e.shiftKey) {
         consume();
         if (tabsRef.current.length > 0) setTabSwitcherOpen((open) => !open);
@@ -785,22 +804,44 @@ export default function App() {
 
   return (
     <div className="app">
-      <Sidebar
-        sessions={sessions}
-        activeSessionId={activeTab?.sessionId ?? null}
-        onOpen={openSession}
-        onNew={() => openEditor("new")}
-        onEdit={(s) => openEditor(s)}
-        onDelete={(s) => setDeleting(s)}
-        onDuplicate={duplicateSession}
-        onArrange={arrangeSessions}
-        onKnownHosts={() => setShowKnownHosts(true)}
-        onAbout={() => setShowAbout(true)}
-        onImport={importSshConfig}
-        onImportSessions={importSessionsJson}
-        onExportSessions={exportSessionsJson}
-        onToast={toast}
-      />
+      {sidebarOpen ? (
+        <Sidebar
+          sessions={sessions}
+          activeSessionId={activeTab?.sessionId ?? null}
+          onOpen={openSession}
+          onNew={() => openEditor("new")}
+          onEdit={(s) => openEditor(s)}
+          onDelete={(s) => setDeleting(s)}
+          onDuplicate={duplicateSession}
+          onArrange={arrangeSessions}
+          onKnownHosts={() => setShowKnownHosts(true)}
+          onAbout={() => setShowAbout(true)}
+          onImport={importSshConfig}
+          onImportSessions={importSessionsJson}
+          onExportSessions={exportSessionsJson}
+          onToast={toast}
+          onCollapse={() => setSidebarOpen(false)}
+        />
+      ) : (
+        <aside className="sidebar-rail" aria-label="已收起的侧边栏">
+          <button
+            type="button"
+            className="sidebar-rail-expand"
+            onClick={() => setSidebarOpen(true)}
+            title={`展开侧边栏（${IS_MAC ? "⌘B" : "Ctrl+Shift+B"}）`}
+            aria-label="展开侧边栏"
+          >
+            <BrandMark className="brand-mark sidebar-rail-mark" />
+            <span className="sidebar-rail-chev" aria-hidden="true">
+              <IconChevron size={13} />
+            </span>
+            <span className="sidebar-rail-label">连接列表</span>
+            {sessions.length > 0 && (
+              <span className="sidebar-rail-count">{sessions.length}</span>
+            )}
+          </button>
+        </aside>
+      )}
 
       <div className="main">
         <div className="tabbar-row" data-layout={tabLayout}>
