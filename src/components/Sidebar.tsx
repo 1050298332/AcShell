@@ -1,8 +1,9 @@
-import { useMemo, useState, type DragEvent } from "react";
+import { useEffect, useMemo, useState, type DragEvent } from "react";
 import type { Session } from "../types";
 import { sessionSubtitle } from "../lib/format";
 import { copyToClipboard, openContextMenu } from "./ContextMenu";
 import {
+  IconChevron,
   IconCopy,
   IconDownload,
   IconEdit,
@@ -16,6 +17,20 @@ import {
   IconTrash,
   IconUpload,
 } from "./Icons";
+
+const COLLAPSED_GROUPS_KEY = "acshell.sidebar.collapsedGroups";
+
+function loadCollapsedGroups(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_GROUPS_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((value): value is string => typeof value === "string"));
+  } catch {
+    return new Set();
+  }
+}
 
 function groupKeyOf(s: Session): string {
   return s.kind === "local" ? "本机" : s.group.trim() || "未分组";
@@ -61,7 +76,35 @@ export function Sidebar({
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; pos: "before" | "after" } | null>(null);
   const [groupTarget, setGroupTarget] = useState<string | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(loadCollapsedGroups);
   const searching = query.trim().length > 0;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify([...collapsedGroups]));
+    } catch {
+      // 忽略禁用本地存储的情况
+    }
+  }, [collapsedGroups]);
+
+  function toggleGroup(group: string) {
+    if (searching) return;
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(group)) next.delete(group);
+      else next.add(group);
+      return next;
+    });
+  }
+
+  function expandGroup(group: string) {
+    setCollapsedGroups((prev) => {
+      if (!prev.has(group)) return prev;
+      const next = new Set(prev);
+      next.delete(group);
+      return next;
+    });
+  }
 
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -99,6 +142,18 @@ export function Sidebar({
       return a.localeCompare(b, "zh-CN");
     });
   }, [sessions, query]);
+
+  const allCollapsed =
+    groups.length > 0 && groups.every(([group]) => collapsedGroups.has(group));
+
+  function toggleAllGroups() {
+    if (searching || groups.length === 0) return;
+    if (allCollapsed) {
+      setCollapsedGroups(new Set());
+    } else {
+      setCollapsedGroups(new Set(groups.map(([group]) => group)));
+    }
+  }
 
   function clearDrag() {
     setDragId(null);
@@ -208,7 +263,10 @@ export function Sidebar({
   function dropOnGroup(ev: DragEvent, group: string) {
     ev.preventDefault();
     const dragged = dragId ? sessions.find((x) => x.id === dragId) : null;
-    if (dragged) applyDrop(dragged, group, undefined);
+    if (dragged) {
+      applyDrop(dragged, group, undefined);
+      expandGroup(group);
+    }
     clearDrag();
   }
 
@@ -303,6 +361,25 @@ export function Sidebar({
         />
       </div>
 
+      <div className="groups-bar">
+        <span className="groups-bar-title">服务器分组</span>
+        <button
+          type="button"
+          className="groups-bar-toggle"
+          onClick={toggleAllGroups}
+          disabled={searching || groups.length === 0}
+          title={
+            searching
+              ? "搜索时自动展开匹配分组"
+              : allCollapsed
+                ? "展开全部分组"
+                : "收起全部分组"
+          }
+        >
+          {searching ? "搜索自动展开" : allCollapsed ? "展开全部" : "收起全部"}
+        </button>
+      </div>
+
       <div className="session-list">
         {groups.length === 0 && (
           <div style={{ padding: "26px 12px", color: "var(--muted)", fontSize: 12, textAlign: "center", lineHeight: 1.9 }}>
@@ -311,117 +388,145 @@ export function Sidebar({
             点击上方「新建连接」开始
           </div>
         )}
-        {groups.map(([group, list]) => (
-          <div key={group}>
-            <div
-              className={`group-label ${groupTarget === group ? "drop-target" : ""}`}
-              onDragOver={(e) => overGroup(e, group)}
-              onDragLeave={() => {
-                if (groupTarget === group) setGroupTarget(null);
-              }}
-              onDrop={(e) => dropOnGroup(e, group)}
-            >
-              {group === "本机" ? <IconTerminal size={11} /> : <IconServer size={11} />}
-              <span>{group}</span>
-              <span className="count">{list.length}</span>
-            </div>
-            {list.map((s) => (
-              <div
-                key={s.id}
-                className={`session-item ${s.id === activeSessionId ? "active" : ""} ${
-                  dragId === s.id ? "dragging" : ""
-                } ${dropTarget?.id === s.id ? `drop-${dropTarget.pos}` : ""}`}
-                draggable={!searching}
-                onDragStart={(e) => startDrag(e, s)}
-                onDragEnd={clearDrag}
-                onDragOver={(e) => overSession(e, s)}
-                onDrop={(e) => dropOnSession(e, s)}
-                onClick={() => onOpen(s)}
-                onContextMenu={(ev) => {
-                  const isLocal = s.kind === "local";
-                  const address = isLocal
-                    ? ""
-                    : `${s.user ? `${s.user}@` : ""}${s.host}:${s.port}`;
-                  openContextMenu(
-                    ev,
-                    [
-                      {
-                        label: isLocal ? "打开本机终端" : "打开连接",
-                        icon: isLocal ? <IconTerminal size={13} /> : <IconServer size={13} />,
-                        onSelect: () => onOpen(s),
-                      },
-                      {
-                        label: "编辑连接…",
-                        icon: <IconEdit size={13} />,
-                        onSelect: () => onEdit(s),
-                      },
-                      {
-                        label: "复制为新连接",
-                        icon: <IconPlus size={13} />,
-                        onSelect: () => onDuplicate(s),
-                      },
-                      { separator: true },
-                      {
-                        label: "复制地址",
-                        icon: <IconCopy size={13} />,
-                        disabled: !address,
-                        onSelect: () => copyToClipboard(address, onToast),
-                      },
-                      {
-                        label: "复制名称",
-                        onSelect: () => copyToClipboard(s.name || "未命名", onToast),
-                      },
-                      { separator: true },
-                      {
-                        label: "删除连接",
-                        icon: <IconTrash size={13} />,
-                        danger: true,
-                        onSelect: () => onDelete(s),
-                      },
-                    ],
-                    { title: s.name || "未命名", note: address || "本机 Shell" },
-                  );
+        {groups.map(([group, list], groupIndex) => {
+          const collapsed = !searching && collapsedGroups.has(group);
+          const hasActive = list.some((s) => s.id === activeSessionId);
+          const listId = `sidebar-group-${groupIndex}`;
+          return (
+            <div key={group} className={`group-drawer ${collapsed ? "collapsed" : ""}`}>
+              <button
+                type="button"
+                className={`group-label ${groupTarget === group ? "drop-target" : ""} ${
+                  hasActive ? "has-active" : ""
+                }`}
+                aria-expanded={!collapsed}
+                aria-controls={collapsed ? undefined : listId}
+                onClick={() => toggleGroup(group)}
+                title={
+                  searching
+                    ? "搜索时自动展开匹配分组"
+                    : collapsed
+                      ? `展开「${group}」`
+                      : `收起「${group}」`
+                }
+                onDragOver={(e) => overGroup(e, group)}
+                onDragLeave={() => {
+                  if (groupTarget === group) setGroupTarget(null);
                 }}
-                title={s.kind === "local" ? "本机终端" : sessionSubtitle(s.host, s.user, s.port)}
+                onDrop={(e) => dropOnGroup(e, group)}
               >
-                <span
-                  className="session-dot"
-                  style={{
-                    background:
-                      s.color ||
-                      (s.kind === "local"
-                        ? "#7fe08c"
-                        : s.kind === "vnc"
-                          ? "#c792ea"
-                          : s.kind === "rdp"
-                            ? "#ffb454"
-                            : "#5aa9ff"),
-                  }}
-                />
-                <div className="session-meta">
-                  <div className="session-name">{s.name || "未命名"}</div>
-                  <div className="session-host">
-                    {s.kind === "local"
-                      ? "本机 Shell"
-                      : s.kind === "vnc"
-                        ? `VNC · ${sessionSubtitle(s.host, "", s.port)}`
-                        : s.kind === "rdp"
-                          ? `RDP · ${sessionSubtitle(s.host, "", s.port)}`
-                          : sessionSubtitle(s.host, s.user, s.port)}
-                  </div>
+                <span className={`group-chev ${collapsed ? "" : "open"}`} aria-hidden="true">
+                  <IconChevron size={11} />
+                </span>
+                {group === "本机" ? <IconTerminal size={11} /> : <IconServer size={11} />}
+                <span className="group-name">{group}</span>
+                {hasActive && collapsed && (
+                  <span className="group-active-dot" title="当前窗口位于此分组" />
+                )}
+                <span className="count">{list.length}</span>
+              </button>
+              {!collapsed && (
+                <div className="group-sessions" id={listId}>
+                  {list.map((s) => (
+                    <div
+                      key={s.id}
+                      className={`session-item ${s.id === activeSessionId ? "active" : ""} ${
+                        dragId === s.id ? "dragging" : ""
+                      } ${dropTarget?.id === s.id ? `drop-${dropTarget.pos}` : ""}`}
+                      draggable={!searching}
+                      onDragStart={(e) => startDrag(e, s)}
+                      onDragEnd={clearDrag}
+                      onDragOver={(e) => overSession(e, s)}
+                      onDrop={(e) => dropOnSession(e, s)}
+                      onClick={() => onOpen(s)}
+                      onContextMenu={(ev) => {
+                        const isLocal = s.kind === "local";
+                        const address = isLocal
+                          ? ""
+                          : `${s.user ? `${s.user}@` : ""}${s.host}:${s.port}`;
+                        openContextMenu(
+                          ev,
+                          [
+                            {
+                              label: isLocal ? "打开本机终端" : "打开连接",
+                              icon: isLocal ? <IconTerminal size={13} /> : <IconServer size={13} />,
+                              onSelect: () => onOpen(s),
+                            },
+                            {
+                              label: "编辑连接…",
+                              icon: <IconEdit size={13} />,
+                              onSelect: () => onEdit(s),
+                            },
+                            {
+                              label: "复制为新连接",
+                              icon: <IconPlus size={13} />,
+                              onSelect: () => onDuplicate(s),
+                            },
+                            { separator: true },
+                            {
+                              label: "复制地址",
+                              icon: <IconCopy size={13} />,
+                              disabled: !address,
+                              onSelect: () => copyToClipboard(address, onToast),
+                            },
+                            {
+                              label: "复制名称",
+                              onSelect: () => copyToClipboard(s.name || "未命名", onToast),
+                            },
+                            { separator: true },
+                            {
+                              label: "删除连接",
+                              icon: <IconTrash size={13} />,
+                              danger: true,
+                              onSelect: () => onDelete(s),
+                            },
+                          ],
+                          { title: s.name || "未命名", note: address || "本机 Shell" },
+                        );
+                      }}
+                      title={s.kind === "local" ? "本机终端" : sessionSubtitle(s.host, s.user, s.port)}
+                    >
+                      <span
+                        className="session-dot"
+                        style={{
+                          background:
+                            s.color ||
+                            (s.kind === "local"
+                              ? "#7fe08c"
+                              : s.kind === "vnc"
+                                ? "#c792ea"
+                                : s.kind === "rdp"
+                                  ? "#ffb454"
+                                  : "#5aa9ff"),
+                        }}
+                      />
+                      <div className="session-meta">
+                        <div className="session-name">{s.name || "未命名"}</div>
+                        <div className="session-host">
+                          {s.kind === "local"
+                            ? "本机 Shell"
+                            : s.kind === "vnc"
+                              ? `VNC · ${sessionSubtitle(s.host, "", s.port)}`
+                              : s.kind === "rdp"
+                                ? `RDP · ${sessionSubtitle(s.host, "", s.port)}`
+                                : sessionSubtitle(s.host, s.user, s.port)}
+                        </div>
+                      </div>
+                      <div className="session-actions" onClick={(e) => e.stopPropagation()}>
+                        <button className="icon-btn" title="编辑" onClick={() => onEdit(s)}>
+                          <IconEdit size={13} />
+                        </button>
+                        <button className="icon-btn danger" title="删除" onClick={() => onDelete(s)}>
+                          <IconTrash size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-                <div className="session-actions" onClick={(e) => e.stopPropagation()}>
-                  <button className="icon-btn" title="编辑" onClick={() => onEdit(s)}>
-                    <IconEdit size={13} />
-                  </button>
-                  <button className="icon-btn danger" title="删除" onClick={() => onDelete(s)}>
-                    <IconTrash size={13} />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        ))}
+              )}
+            </div>
+          );
+        })}
       </div>
 
       <div className="side-footer">
