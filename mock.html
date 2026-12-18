@@ -175,7 +175,7 @@
           "/Users/mock/notes.md": "# 本周待办\n\n- 完成文件右键快捷操作\n- 验证 SFTP 压缩 / 解压\n- 更新 README\n",
           "/Users/mock/Desktop/todo.txt": "1. 备份数据库\n2. 检查日志\n3. 发布新版本\n",
           "/Users/mock/Documents/product-plan.md": "# 产品规划\n\n## 目标\n打造国产化多协议终端工作台。\n",
-          "/Users/mock/projects/acshell/package.json": "{\n  \"name\": \"acshell\",\n  \"version\": \"0.1.1\",\n  \"private\": true\n}\n",
+          "/Users/mock/projects/acshell/package.json": "{\n  \"name\": \"acshell\",\n  \"version\": \"0.1.2\",\n  \"private\": true\n}\n",
           "/Users/mock/projects/acshell/README.md": "# AcShell · 艾壳终端\n\nSSH / VNC / RDP / 本机终端 / SFTP / 本机文件。\n",
           "/Users/mock/projects/acshell/src/main.tsx": "import React from \"react\";\nimport { createRoot } from \"react-dom/client\";\n\ncreateRoot(document.getElementById(\"root\")!).render(<App />);\n",
         };
@@ -586,11 +586,17 @@
               case "server_time": {
                 const kind = (window.__mockTermKinds || {})[args.termId] || "local";
                 if (kind === "ssh") {
+                  const q = new URLSearchParams(location.search);
+                  const offsetParam = q.get("offset");
                   return {
                     epochMs: Date.now() + (window.__mockServerSkewMs || 0),
-                    zone: window.__mockServerZone || "CST",
+                    zone: window.__mockServerZone || q.get("zone") || "CST",
                     utcOffsetMinutes:
-                      window.__mockServerOffset == null ? 480 : window.__mockServerOffset,
+                      window.__mockServerOffset != null
+                        ? window.__mockServerOffset
+                        : offsetParam != null && offsetParam !== ""
+                          ? Number(offsetParam)
+                          : 480,
                     remote: true,
                   };
                 }

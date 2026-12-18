@@ -12,7 +12,7 @@ function platformLabel(): string {
 
 /** 关于 AcShell：项目简介、版本号、支持能力与技术栈信息。 */
 export function AboutDialog({ onClose }: { onClose: () => void }) {
-  const version = pkg.version || "0.1.1";
+  const version = pkg.version || "0.1.2";
   const platform = platformLabel();
 
   return (
