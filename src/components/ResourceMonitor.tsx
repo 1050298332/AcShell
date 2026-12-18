@@ -3,7 +3,8 @@ import type { ClientStats } from "../types";
 import { api } from "../lib/api";
 
 const MAX_POINTS = 18;
-const POLL_MS = 2000;
+const LOCAL_POLL_MS = 2000;
+const REMOTE_POLL_MS = 4000;
 
 function formatRate(bytesPerSec: number): string {
   const v = Math.max(0, bytesPerSec);
@@ -17,8 +18,23 @@ function formatRate(bytesPerSec: number): string {
 }
 
 function formatMem(mb: number): string {
+  if (mb >= 1024 * 1024) return `${(mb / (1024 * 1024)).toFixed(2)} TB`;
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
   return `${Math.round(mb)} MB`;
+}
+
+function formatDiskShort(mb: number): string {
+  if (mb >= 1024 * 1024) return `${(mb / (1024 * 1024)).toFixed(1)} TB`;
+  if (mb >= 1024) return `${Math.round(mb / 1024)} GB`;
+  return `${Math.round(mb)} MB`;
+}
+
+function diskLabel(mount: string): string {
+  if (/^[A-Za-z]:[\\/]?$/.test(mount)) return mount.slice(0, 2).toUpperCase();
+  if (mount === "/") return "系统盘";
+  const trimmed = mount.replace(/[\\/]+$/, "");
+  const base = trimmed.split(/[\\/]/).pop();
+  return base || mount;
 }
 
 function Spark({ values, color }: { values: number[]; color: string }) {
@@ -50,8 +66,15 @@ function Spark({ values, color }: { values: number[]; color: string }) {
   );
 }
 
-/// 客户端底部状态栏的资源使用情况：主程序 + RDP 引擎进程占用，以及系统网络吞吐。
-export function ResourceMonitor() {
+/// 底部状态栏的资源使用情况：SSH 会话采集远端服务器，本机终端采集本机。
+export function ResourceMonitor({
+  termId,
+  remote,
+}: {
+  termId: string;
+  remote: boolean;
+}) {
+  const pollMs = remote ? REMOTE_POLL_MS : LOCAL_POLL_MS;
   const [stats, setStats] = useState<ClientStats | null>(null);
   const [hist, setHist] = useState<{ cpu: number[]; mem: number[]; net: number[] }>({
     cpu: [],
@@ -61,41 +84,71 @@ export function ResourceMonitor() {
 
   useEffect(() => {
     let alive = true;
+    setStats(null);
+    setHist({ cpu: [], mem: [], net: [] });
     const tick = () => {
-      api
-        .clientStats()
+      const request = remote ? api.serverStats(termId) : api.clientStats();
+      request
         .then((s) => {
           if (!alive) return;
           setStats(s);
+          const cpuSample = s.remote ? s.systemCpu : s.processCpu;
+          const memSample = s.remote ? s.systemMemUsedMb : s.processMemMb;
           setHist((h) => ({
-            cpu: [...h.cpu, Math.max(0, s.processCpu)].slice(-MAX_POINTS),
-            mem: [...h.mem, Math.max(0, s.processMemMb)].slice(-MAX_POINTS),
+            cpu: [...h.cpu, Math.max(0, cpuSample)].slice(-MAX_POINTS),
+            mem: [...h.mem, Math.max(0, memSample)].slice(-MAX_POINTS),
             net: [...h.net, Math.max(0, s.netRxBps + s.netTxBps)].slice(-MAX_POINTS),
           }));
         })
         .catch(() => {});
     };
     tick();
-    const id = window.setInterval(tick, POLL_MS);
+    const id = window.setInterval(tick, pollMs);
     return () => {
       alive = false;
       window.clearInterval(id);
     };
-  }, []);
+  }, [termId, remote, pollMs]);
 
   if (!stats) return null;
-  const cpu = Math.max(0, stats.processCpu);
+  const isRemote = stats.remote;
+  const cpu = Math.max(0, isRemote ? stats.systemCpu : stats.processCpu);
   const cpuText = cpu >= 10 ? `${Math.round(cpu)}%` : `${cpu.toFixed(1)}%`;
   const memPct =
     stats.systemMemTotalMb > 0
       ? `${Math.round((stats.processMemMb / stats.systemMemTotalMb) * 100)}%`
       : "";
+  const systemMemPct =
+    stats.systemMemTotalMb > 0
+      ? Math.round((stats.systemMemUsedMb / stats.systemMemTotalMb) * 100)
+      : 0;
+  const memChipText = isRemote
+    ? stats.systemMemTotalMb > 0
+      ? `${systemMemPct}%`
+      : formatMem(stats.systemMemUsedMb)
+    : formatMem(stats.processMemMb);
+  const disks = (stats.disks ?? [])
+    .map((d) => {
+      const total = Math.max(0, d.totalMb || 0);
+      const used = Math.min(Math.max(0, d.usedMb || 0), total);
+      const pct = total > 0 ? Math.round((used / total) * 100) : 0;
+      const level = pct >= 90 ? "danger" : pct >= 80 ? "warn" : "";
+      return {
+        mount: d.mount || "/",
+        label: diskLabel(d.mount || "/"),
+        used,
+        total,
+        free: Math.max(0, total - used),
+        pct,
+        level,
+      };
+    })
+    .filter((d) => d.total > 0);
+  const visibleDisks = disks.slice(0, 3);
+  const hiddenDiskCount = Math.max(0, disks.length - visibleDisks.length);
 
   return (
-    <span
-      className="res-monitor"
-      title={`客户端进程 CPU ${cpu.toFixed(1)}% · 整机 CPU ${stats.systemCpu.toFixed(1)}%\n进程内存 ${formatMem(stats.processMemMb)}${memPct ? `（占整机 ${memPct}）` : ""} · 整机内存 ${formatMem(stats.systemMemUsedMb)} / ${formatMem(stats.systemMemTotalMb)}\n系统网络吞吐（每 ${POLL_MS / 1000} 秒采样）`}
-    >
+    <span className="res-monitor">
       <span className="res-chip">
         <span className="res-label">CPU</span>
         <Spark values={hist.cpu} color="#38d9a9" />
@@ -104,12 +157,92 @@ export function ResourceMonitor() {
       <span className="res-chip">
         <span className="res-label">内存</span>
         <Spark values={hist.mem} color="#5aa9ff" />
-        <span className="res-value">{formatMem(stats.processMemMb)}</span>
+        <span className="res-value">{memChipText}</span>
       </span>
       <span className="res-chip net">
         <span className="res-label">网络</span>
         <span className="res-value rx">↓ {formatRate(stats.netRxBps)}</span>
         <span className="res-value tx">↑ {formatRate(stats.netTxBps)}</span>
+      </span>
+      {disks.length > 0 && (
+        <span className={`res-chip disk${disks.length > 1 ? " multi" : ""}`}>
+          <span className="res-label">磁盘</span>
+          {visibleDisks.map((d, index) => (
+            <span
+              key={d.mount}
+              className={`res-disk-item${index > 0 ? " extra" : ""}`}
+              aria-label={`${d.label} 已用 ${d.pct}%`}
+            >
+              {disks.length > 1 && <span className="res-disk-name">{d.label}</span>}
+              <span className={`res-bar${d.level ? ` ${d.level}` : ""}`} aria-hidden="true">
+                <span style={{ width: `${d.pct}%` }} />
+              </span>
+              <span className="res-value">{d.pct}%</span>
+            </span>
+          ))}
+          {disks.length === 1 && (
+            <span className="res-disk-size">
+              {formatDiskShort(disks[0].used)} / {formatDiskShort(disks[0].total)}
+            </span>
+          )}
+          {hiddenDiskCount > 0 && (
+            <span className="res-disk-more">+{hiddenDiskCount}</span>
+          )}
+        </span>
+      )}
+      <span className="res-tip" role="tooltip">
+        {isRemote ? (
+          <>
+            <span className="res-tip-row">
+              <span className="res-tip-key">服务器资源</span>
+              <span className="res-tip-val">
+                CPU {stats.systemCpu.toFixed(1)}% · 内存 {formatMem(stats.systemMemUsedMb)} /{" "}
+                {formatMem(stats.systemMemTotalMb)}
+                {stats.systemMemTotalMb > 0 ? `（${systemMemPct}%）` : ""}
+              </span>
+            </span>
+            <span className="res-tip-row">
+              <span className="res-tip-key">服务器网络</span>
+              <span className="res-tip-val">
+                ↓ {formatRate(stats.netRxBps)} · ↑ {formatRate(stats.netTxBps)}（每 {pollMs / 1000} 秒采样）
+              </span>
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="res-tip-row">
+              <span className="res-tip-key">客户端进程</span>
+              <span className="res-tip-val">
+                CPU {cpu.toFixed(1)}% · 内存 {formatMem(stats.processMemMb)}
+                {memPct ? `（占整机 ${memPct}）` : ""}
+              </span>
+            </span>
+            <span className="res-tip-row">
+              <span className="res-tip-key">整机资源</span>
+              <span className="res-tip-val">
+                CPU {stats.systemCpu.toFixed(1)}% · 内存 {formatMem(stats.systemMemUsedMb)} /{" "}
+                {formatMem(stats.systemMemTotalMb)}
+              </span>
+            </span>
+            <span className="res-tip-row">
+              <span className="res-tip-key">系统网络</span>
+              <span className="res-tip-val">
+                ↓ {formatRate(stats.netRxBps)} · ↑ {formatRate(stats.netTxBps)}（每 {pollMs / 1000} 秒采样）
+              </span>
+            </span>
+          </>
+        )}
+        {disks.map((d, index) => (
+          <span className="res-tip-row" key={d.mount}>
+            <span className="res-tip-key">
+              {index === 0 ? (isRemote ? "服务器磁盘" : "系统磁盘") : `磁盘 ${d.label}`}
+            </span>
+            <span className="res-tip-val">
+              {d.mount} · 已用 {formatMem(d.used)} / {formatMem(d.total)}（{d.pct}%，剩余{" "}
+              {formatMem(d.free)}）
+            </span>
+          </span>
+        ))}
       </span>
     </span>
   );

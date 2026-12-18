@@ -39,6 +39,7 @@ pub fn run() {
             commands::secret_save,
             commands::secret_delete,
             commands::client_stats,
+            commands::server_stats,
             commands::server_time,
             commands::shell_commands,
             commands::known_hosts_all,

@@ -113,6 +113,14 @@ export interface ClientStats {
   systemMemTotalMb: number;
   netRxBps: number;
   netTxBps: number;
+  disks: DiskStats[];
+  remote: boolean;
+}
+
+export interface DiskStats {
+  mount: string;
+  usedMb: number;
+  totalMb: number;
 }
 
 /** 加密保存在本机的登录凭据（后端 AES-256-GCM 凭据库） */

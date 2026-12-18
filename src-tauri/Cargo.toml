@@ -1,6 +1,6 @@
 [package]
 name = "acshell"
-version = "0.1.2"
+version = "0.1.3"
 description = "AcShell · 艾壳终端 —— 国产 SSH / SFTP 终端工作台"
 authors = ["Aclles"]
 license = "MIT"
@@ -38,7 +38,7 @@ uuid = { version = "1", features = ["v4"] }
 # 本地凭据库：AES-256-GCM 加密保存登录密码
 aes-gcm = "0.10"
 # 底部状态栏资源监视：CPU / 内存 / 网络（纯 Rust，三端通用）
-sysinfo = { version = "0.33", default-features = false, features = ["system", "network"] }
+sysinfo = { version = "0.33", default-features = false, features = ["system", "network", "disk"] }
 # 文件快捷操作：压缩包创建 / 解压、SHA-256 校验
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4"

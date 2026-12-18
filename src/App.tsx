@@ -1270,7 +1270,10 @@ export default function App() {
           {activeTab?.status === "open" && (
             <>
               <span className="sep status-res-sep" />
-              <ResourceMonitor />
+              <ResourceMonitor
+                termId={activeTab?.id ?? ""}
+                remote={activeSession?.kind === "ssh"}
+              />
             </>
           )}
           <span className="sep status-encoding-sep" />

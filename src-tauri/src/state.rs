@@ -13,7 +13,7 @@ use crate::model::Session;
 use crate::rdp::RdpSession;
 use crate::secrets::SecretVault;
 use crate::ssh::ClientHandle;
-use crate::stats::StatsMonitor;
+use crate::stats::{RemoteStatsMonitor, StatsMonitor};
 use crate::vnc::VncRelay;
 
 /// 终端输入的去向：本地 PTY 或 SSH 通道。
@@ -61,6 +61,8 @@ pub struct AppState {
     pub secrets: Mutex<SecretVault>,
     /// 底部资源监视的采样状态（CPU / 网络需要保留上次采样）
     pub stats: Mutex<StatsMonitor>,
+    /// SSH 终端的远端资源采样状态：termId -> 上次计数
+    pub remote_stats: Mutex<HashMap<String, RemoteStatsMonitor>>,
     /// 正在进行的 SFTP 传输：传输 id -> 取消标记
     pub transfers: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
 }
@@ -80,6 +82,7 @@ impl AppState {
             known_hosts: Mutex::new(known_hosts),
             secrets: Mutex::new(secrets),
             stats: Mutex::new(StatsMonitor::new()),
+            remote_stats: Mutex::new(HashMap::new()),
             transfers: Mutex::new(HashMap::new()),
         }
     }

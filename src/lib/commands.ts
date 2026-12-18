@@ -1061,7 +1061,7 @@ const POSIX_COMMANDS: CommandInfo[] = [
     desc: "计算文件 SHA-256 校验值",
     category: "查看与编辑",
     tip: "-c 校验清单文件 · macOS 对应 shasum -a 256",
-    example: "sha256sum AcShell_0.1.2_aarch64.dmg",
+    example: "sha256sum AcShell_0.1.3_aarch64.dmg",
   },
   {
     name: "md5sum",
@@ -1852,7 +1852,7 @@ const POSIX_COMMANDS: CommandInfo[] = [
     desc: "设置只读变量",
     category: "批处理与变量",
     tip: "赋值后当前 shell 内不能修改 · readonly -p 查看全部",
-    example: "readonly VERSION=0.1.2",
+    example: "readonly VERSION=0.1.3",
   },
   {
     name: "help",

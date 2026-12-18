@@ -33,6 +33,8 @@ export const api = {
     invoke<void>("secret_save", { sessionId, password, username }),
   secretDelete: (sessionId: string) => invoke<void>("secret_delete", { sessionId }),
   clientStats: () => invoke<ClientStats>("client_stats"),
+  serverStats: (termId: string) =>
+    invoke<ClientStats>("server_stats", { termId }),
   serverTime: (termId: string) => invoke<ServerTime>("server_time", { termId }),
   shellCommands: (termId: string, flavor: string) =>
     invoke<ShellCommandList>("shell_commands", { termId, flavor }),

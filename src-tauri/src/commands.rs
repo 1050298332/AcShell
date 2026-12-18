@@ -16,7 +16,7 @@ use crate::pty;
 use crate::rdp;
 use crate::secrets::StoredSecret;
 use crate::sftp;
-use crate::stats::ClientStats;
+use crate::stats::{parse_remote_snapshot, ClientStats, REMOTE_STATS_CMD};
 use crate::ssh::{self, ClientHandle};
 use crate::sshconfig;
 use crate::state::{unb64, AppState, Conn, LocalHandles, Sink, SshHandle};
@@ -221,6 +221,36 @@ pub fn client_stats(state: State<'_, AppState>) -> ClientStats {
     }
     let mut monitor = state.stats.lock().unwrap();
     monitor.sample(&pids)
+}
+
+/// SSH 终端轮询：通过一次远端命令读取服务器 CPU / 内存 / 网络 / 磁盘。
+#[tauri::command]
+pub async fn server_stats(
+    state: State<'_, AppState>,
+    term_id: String,
+) -> Result<ClientStats, String> {
+    let conn = state.conn(&term_id)?;
+    let ssh = conn
+        .ssh
+        .clone()
+        .ok_or_else(|| "当前终端不是 SSH 连接".to_string())?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(4),
+        ssh::exec(&ssh.handle, REMOTE_STATS_CMD),
+    )
+    .await
+    .map_err(|_| "读取服务器资源超时".to_string())?
+    .map_err(|e| format!("读取服务器资源失败：{e}"))?;
+    let snap = parse_remote_snapshot(&out.stdout).ok_or_else(|| {
+        if out.stderr.is_empty() {
+            "服务器未提供可识别的资源信息（需要 Linux /proc）".to_string()
+        } else {
+            format!("读取服务器资源失败：{}", out.stderr)
+        }
+    })?;
+    let mut map = state.remote_stats.lock().unwrap();
+    let monitor = map.entry(term_id).or_default();
+    Ok(monitor.apply(snap))
 }
 
 #[tauri::command]
@@ -556,6 +586,7 @@ pub async fn terminal_close(
     term_id: String,
 ) -> Result<(), String> {
     let conn = state.conns.lock().unwrap().remove(&term_id);
+    state.remote_stats.lock().unwrap().remove(&term_id);
     if let Some(conn) = conn {
         if let Some(local) = &conn.local {
             if let Ok(mut child) = local.child.lock() {
