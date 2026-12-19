@@ -733,12 +733,13 @@ pub async fn vnc_start(
         .await
         .map_err(|e| format!("{e:#}"))?;
     let ws_port = relay.port;
+    let token = relay.token.clone();
 
     let previous = state.vncs.lock().unwrap().insert(term_id, relay);
     if let Some(previous) = previous {
         previous.shutdown();
     }
-    Ok(VncInfo { ws_port })
+    Ok(VncInfo { ws_port, token })
 }
 
 /// 关闭某个标签的 VNC 中继（标签关闭或重连前调用）。

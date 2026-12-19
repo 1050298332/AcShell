@@ -116,7 +116,12 @@ export function ContextMenuHost() {
       closeContextMenu();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeContextMenu();
+      if (e.key === "Escape") {
+        // 只关闭右键菜单，不要继续冒泡去关闭所在的弹窗
+        e.preventDefault();
+        e.stopPropagation();
+        closeContextMenu();
+      }
     };
     const onScroll = () => closeContextMenu();
     window.addEventListener("mousedown", onDown, true);

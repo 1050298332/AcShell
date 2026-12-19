@@ -7,6 +7,9 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { BrandMark, Sidebar } from "./components/Sidebar";
@@ -23,6 +26,7 @@ import { CommandSheet } from "./components/CommandSheet";
 import { TabSwitcher } from "./components/TabSwitcher";
 import { KnownHostsDialog } from "./components/KnownHostsDialog";
 import { AboutDialog } from "./components/AboutDialog";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { ConfirmDialog, PromptDialog } from "./components/Modal";
 import { readClipboard, writeClipboard } from "./lib/clipboard";
 import {
@@ -55,6 +59,18 @@ import type {
 } from "./types";
 import { emptySession } from "./types";
 import { sessionSubtitle } from "./lib/format";
+import {
+  getTermFontScale,
+  getUiFontScale,
+  resetTermFontScale,
+  resetUiFontScale,
+  setTermFontScale,
+  setUiFontScale,
+  TERM_SCALE_STEP,
+  UI_SCALE_STEP,
+  type UiFontRegion,
+  type ZoomRegion,
+} from "./lib/prefs";
 import { tabDisplayNames } from "./lib/tabs";
 
 // noVNC 体积较大，且只在打开 VNC 标签时才需要
@@ -83,6 +99,28 @@ const MOD = IS_MAC ? "⌘" : "Ctrl+";
 type TabLayout = "scroll" | "wrap";
 const TAB_LAYOUT_KEY = "acshell.tabLayout";
 const SIDEBAR_OPEN_KEY = "acshell.sidebar.open";
+const SIDEBAR_WIDTH_KEY = "acshell.sidebar.width";
+const FILE_WIDTH_KEY = "acshell.filePanel.width";
+const LEGACY_DOCK_WIDTH_KEY = "acshell.leftDock.width";
+const DOCK_MIN_W = 280;
+const DOCK_MAX_W = 760;
+const DOCK_DEFAULT_W = 420;
+const FILE_SIDE_KEY = "acshell.filePanel.side";
+type FilePanelSide = "left" | "right";
+type DockResizeTarget = "sidebar" | "file";
+
+function loadDockWidth(key: string): number {
+  try {
+    const raw = localStorage.getItem(key) ?? localStorage.getItem(LEGACY_DOCK_WIDTH_KEY);
+    if (raw != null) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n >= DOCK_MIN_W) return Math.min(DOCK_MAX_W, Math.round(n));
+    }
+  } catch {
+    // 忽略禁用本地存储的情况
+  }
+  return DOCK_DEFAULT_W;
+}
 
 /** 把剪贴板文本插到输入框 / 可编辑区域的光标处，并触发 React 的 onChange。 */
 function insertIntoEditable(el: HTMLElement, text: string) {
@@ -162,6 +200,7 @@ export default function App() {
   const [deleting, setDeleting] = useState<Session | null>(null);
   const [showKnownHosts, setShowKnownHosts] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [showCommands, setShowCommands] = useState(false);
   const [showForwards, setShowForwards] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -180,6 +219,20 @@ export default function App() {
       return true;
     }
   });
+  const [sidebarWidth, setSidebarWidth] = useState(() => loadDockWidth(SIDEBAR_WIDTH_KEY));
+  const [fileWidth, setFileWidth] = useState(() => loadDockWidth(FILE_WIDTH_KEY));
+  const [dockResizing, setDockResizing] = useState<DockResizeTarget | null>(null);
+  const [filePanelSide, setFilePanelSide] = useState<FilePanelSide>(() => {
+    try {
+      return localStorage.getItem(FILE_SIDE_KEY) === "right" ? "right" : "left";
+    } catch {
+      return "left";
+    }
+  });
+  const [uiScales, setUiScales] = useState(() => ({
+    sidebar: getUiFontScale("sidebar"),
+    files: getUiFontScale("files"),
+  }));
   const [tabScroll, setTabScroll] = useState({
     left: false,
     right: false,
@@ -194,7 +247,12 @@ export default function App() {
   sessionsRef.current = sessions;
   const tabbarRef = useRef<HTMLDivElement>(null);
   const tabElsRef = useRef(new Map<string, HTMLDivElement>());
+  const pointerRef = useRef({ x: -1, y: -1 });
   const tabNames = useMemo(() => tabDisplayNames(tabs), [tabs]);
+
+  const changeUiScale = useCallback((region: UiFontRegion, next: number) => {
+    setUiScales((prev) => (prev[region] === next ? prev : { ...prev, [region]: next }));
+  }, []);
 
   const toast = useCallback((text: string, tone: Toast["tone"] = "info") => {
     const id = crypto.randomUUID();
@@ -308,6 +366,30 @@ export default function App() {
       // 忽略禁用本地存储的情况
     }
   }, [sidebarOpen]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+    } catch {
+      // 忽略禁用本地存储的情况
+    }
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(FILE_WIDTH_KEY, String(fileWidth));
+    } catch {
+      // 忽略禁用本地存储的情况
+    }
+  }, [fileWidth]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(FILE_SIDE_KEY, filePanelSide);
+    } catch {
+      // 忽略禁用本地存储的情况
+    }
+  }, [filePanelSide]);
 
   useLayoutEffect(() => {
     syncTabScroll();
@@ -719,12 +801,122 @@ export default function App() {
   }
 
   useEffect(() => {
+    const onPointer = (e: PointerEvent) => {
+      pointerRef.current = { x: e.clientX, y: e.clientY };
+    };
+    window.addEventListener("pointermove", onPointer, { passive: true });
+    window.addEventListener("pointerdown", onPointer, { passive: true });
+    return () => {
+      window.removeEventListener("pointermove", onPointer);
+      window.removeEventListener("pointerdown", onPointer);
+    };
+  }, []);
+
+  useEffect(() => {
+    const fromElement = (el: Element | null): ZoomRegion | null => {
+      const host = el?.closest<HTMLElement>("[data-zoom-region]");
+      if (!host) return null;
+      const rect = host.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const region = host.dataset.zoomRegion;
+      return region === "terminal" || region === "sidebar" || region === "files"
+        ? region
+        : null;
+    };
+
+    const zoomRegionAt = (): ZoomRegion | null => {
+      const { x, y } = pointerRef.current;
+      const atPoint = x >= 0 && y >= 0 ? document.elementFromPoint(x, y) : null;
+      // 以鼠标所在区域为准；鼠标不在可缩放区域时（如顶部栏/状态栏）再回退到焦点/可见区域
+      const pointerHit = fromElement(atPoint);
+      if (pointerHit) return pointerHit;
+      // 远程桌面画面不支持字号缩放，鼠标停在其上时不要误调其他面板
+      if (atPoint?.closest(".term-area")) return null;
+      const focused = fromElement(document.activeElement);
+      if (focused) return focused;
+      const regions = Array.from(
+        document.querySelectorAll<HTMLElement>("[data-zoom-region]"),
+      );
+      const hasVisible = (region: ZoomRegion) =>
+        regions.some((el) => {
+          if (el.dataset.zoomRegion !== region) return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        });
+      if (hasVisible("terminal")) return "terminal";
+      if (hasVisible("sidebar")) return "sidebar";
+      if (hasVisible("files")) return "files";
+      // 没有任何可见的可缩放区域时不缩放，避免调整隐藏面板
+      return null;
+    };
+
+    const showZoomToast = (text: string) => {
+      const id = `zoom-${crypto.randomUUID()}`;
+      setToasts((prev) => [
+        ...prev.filter((x) => !x.id.startsWith("zoom-")),
+        { id, text, tone: "info" },
+      ]);
+      window.setTimeout(
+        () => setToasts((prev) => prev.filter((x) => x.id !== id)),
+        1600,
+      );
+    };
+
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing) return;
       const consume = () => {
         e.preventDefault();
         e.stopPropagation();
       };
+
+      // 缩放组合键在任何情况下都吞掉，避免触发 WebView/浏览器的整页缩放
+      const zoomChord = IS_MAC
+        ? e.metaKey && !e.ctrlKey && !e.altKey
+        : e.ctrlKey && !e.altKey && !e.metaKey;
+      const zoomAction =
+        e.key === "=" || e.key === "+" || e.code === "NumpadAdd"
+          ? "in"
+          : e.key === "-" || e.key === "_" || e.code === "NumpadSubtract"
+            ? "out"
+            : e.key === "0" || e.code === "Numpad0" || e.code === "Digit0"
+              ? "reset"
+              : null;
+
+      // 弹窗打开时暂停全局快捷键，让键盘操作只作用于弹窗内部
+      if (document.querySelector(".modal-mask")) {
+        if (zoomChord && zoomAction) consume();
+        return;
+      }
+
+      // 放大 / 缩小 / 重置文字：根据鼠标所在区域（无鼠标区域时回退到焦点/当前区域）
+      if (zoomChord && zoomAction) {
+        consume();
+        const region = zoomRegionAt();
+        if (!region) return;
+        if (region === "terminal") {
+          const current = getTermFontScale();
+          const next =
+            zoomAction === "reset"
+              ? resetTermFontScale()
+              : setTermFontScale(
+                  current + (zoomAction === "in" ? TERM_SCALE_STEP : -TERM_SCALE_STEP),
+                );
+          showZoomToast(`终端字号 ${Math.round(next * 100)}%`);
+        } else {
+          const current = getUiFontScale(region);
+          const next =
+            zoomAction === "reset"
+              ? resetUiFontScale(region)
+              : setUiFontScale(
+                  region,
+                  current + (zoomAction === "in" ? UI_SCALE_STEP : -UI_SCALE_STEP),
+                );
+          setUiScales((prev) => ({ ...prev, [region]: next }));
+          const label = region === "sidebar" ? "连接列表" : "文件管理";
+          showZoomToast(`${label}字号 ${Math.round(next * 100)}%`);
+        }
+        return;
+      }
 
       // Ctrl+Tab / Ctrl+Shift+Tab：在所有平台循环切换窗口
       if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Tab") {
@@ -801,46 +993,226 @@ export default function App() {
     ? sessions.find((s) => s.id === activeTab.sessionId) || null
     : null;
   const groups = [...new Set(sessions.map((s) => s.group.trim()).filter(Boolean))];
+  const canShowFiles = Boolean(
+    activeSession && (activeSession.kind === "ssh" || activeSession.kind === "local"),
+  );
+  const filesActive = Boolean(activeTab?.showSftp && canShowFiles);
+  const filesOnLeft = filesActive && filePanelSide === "left";
+
+  function showFilesPanel() {
+    if (!activeTab || !canShowFiles) return;
+    if (filePanelSide === "left") setFileWidth(sidebarWidth);
+    if (!activeTab.showSftp) patchTab(activeTab.id, { showSftp: true });
+  }
+
+  function showConnectionsList() {
+    if (filePanelSide === "left") setSidebarWidth(fileWidth);
+    setSidebarOpen(true);
+    if (activeTab?.showSftp) patchTab(activeTab.id, { showSftp: false });
+  }
+
+  function dockMaxWidth(target: DockResizeTarget) {
+    const otherDockWidth =
+      target === "sidebar"
+        ? filesActive && filePanelSide === "right"
+          ? fileWidth
+          : 0
+        : sidebarOpen && (!filesActive || filePanelSide === "right")
+          ? sidebarWidth
+          : 0;
+    const maxLimit = Math.round(window.innerWidth - otherDockWidth - 360);
+    return Math.min(DOCK_MAX_W, Math.max(DOCK_MIN_W, maxLimit));
+  }
+
+  function applyDockWidth(target: DockResizeTarget, next: number) {
+    if (target === "sidebar") {
+      setSidebarWidth(next);
+    } else {
+      setFileWidth(next);
+      // 文件管理在左侧时与连接列表占用同一个槽位，宽度保持同步
+      if (filePanelSide === "left") setSidebarWidth(next);
+    }
+  }
+
+  function nudgeDockWidth(
+    ev: ReactKeyboardEvent<HTMLDivElement>,
+    edge: "left" | "right",
+    target: DockResizeTarget,
+  ) {
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+    ev.preventDefault();
+    const dir = ev.key === "ArrowRight" ? 1 : -1;
+    const delta = (edge === "left" ? dir : -dir) * 16;
+    const current = target === "sidebar" ? sidebarWidth : fileWidth;
+    const maxW = dockMaxWidth(target);
+    const next = Math.min(maxW, Math.max(DOCK_MIN_W, current + delta));
+    applyDockWidth(target, next);
+  }
+
+  function startDockResize(
+    ev: ReactPointerEvent<HTMLDivElement>,
+    edge: "left" | "right",
+    target: DockResizeTarget,
+  ) {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    const handle = ev.currentTarget;
+    const pointerId = ev.pointerId;
+    try {
+      handle.setPointerCapture(pointerId);
+    } catch {
+      // 某些 WebView 不支持 pointer capture 时仍依赖 window 监听
+    }
+    const startX = ev.clientX;
+    const startW = target === "sidebar" ? sidebarWidth : fileWidth;
+    const maxW = dockMaxWidth(target);
+    setDockResizing(target);
+    document.body.classList.add("col-resizing");
+    const onMove = (e: PointerEvent) => {
+      const delta = edge === "left" ? e.clientX - startX : startX - e.clientX;
+      const next = Math.min(maxW, Math.max(DOCK_MIN_W, startW + delta));
+      applyDockWidth(target, next);
+    };
+    const onUp = () => {
+      setDockResizing(null);
+      document.body.classList.remove("col-resizing");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
+      try {
+        if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+      } catch {
+        // 忽略已经释放的 capture
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
+  }
+
+  const filePanels = tabs.map((t) => {
+    const s = sessions.find((x) => x.id === t.sessionId);
+    if (!s || (s.kind !== "ssh" && s.kind !== "local") || !t.showSftp) {
+      return null;
+    }
+    const active = t.id === activeId;
+    return (
+      <div
+        key={t.id}
+        className="left-dock-panel"
+        style={{ display: active ? "flex" : "none" }}
+      >
+        {s.kind === "ssh" ? (
+          <SftpPanel
+            termId={t.id}
+            active={active}
+            ready={t.status === "open" || t.status === "closed"}
+            initialPath={t.home}
+            label={s.name}
+            subtitle={s.user ? `${s.user}@${s.host}` : s.host}
+            onToast={toast}
+            onClose={showConnectionsList}
+            fontScale={uiScales.files}
+            filePanelSide={filePanelSide}
+            onToggleFilePanelSide={() =>
+              setFilePanelSide((side) => (side === "left" ? "right" : "left"))
+            }
+          />
+        ) : (
+          <LocalFilesPanel
+            active={active}
+            label={s.name}
+            subtitle="本机文件系统"
+            onToast={toast}
+            onClose={showConnectionsList}
+            fontScale={uiScales.files}
+            filePanelSide={filePanelSide}
+            onToggleFilePanelSide={() =>
+              setFilePanelSide((side) => (side === "left" ? "right" : "left"))
+            }
+          />
+        )}
+      </div>
+    );
+  });
 
   return (
     <div className="app">
-      {sidebarOpen ? (
-        <Sidebar
-          sessions={sessions}
-          activeSessionId={activeTab?.sessionId ?? null}
-          onOpen={openSession}
-          onNew={() => openEditor("new")}
-          onEdit={(s) => openEditor(s)}
-          onDelete={(s) => setDeleting(s)}
-          onDuplicate={duplicateSession}
-          onArrange={arrangeSessions}
-          onKnownHosts={() => setShowKnownHosts(true)}
-          onAbout={() => setShowAbout(true)}
-          onImport={importSshConfig}
-          onImportSessions={importSessionsJson}
-          onExportSessions={exportSessionsJson}
-          onToast={toast}
-          onCollapse={() => setSidebarOpen(false)}
-        />
-      ) : (
-        <aside className="sidebar-rail" aria-label="已收起的侧边栏">
-          <button
-            type="button"
-            className="sidebar-rail-expand"
-            onClick={() => setSidebarOpen(true)}
-            title={`展开侧边栏（${IS_MAC ? "⌘B" : "Ctrl+Shift+B"}）`}
-            aria-label="展开侧边栏"
-          >
-            <BrandMark className="brand-mark sidebar-rail-mark" />
-            <span className="sidebar-rail-chev" aria-hidden="true">
-              <IconChevron size={13} />
-            </span>
-            <span className="sidebar-rail-label">连接列表</span>
-            {sessions.length > 0 && (
-              <span className="sidebar-rail-count">{sessions.length}</span>
-            )}
-          </button>
-        </aside>
+      {!filesOnLeft && (
+        <div
+          className={`left-dock${dockResizing === "sidebar" ? " resizing" : ""}`}
+          style={sidebarOpen ? { width: sidebarWidth } : undefined}
+        >
+          <div className="left-dock-body">
+            <div className="left-dock-menu">
+              {sidebarOpen ? (
+                <Sidebar
+                  sessions={sessions}
+                  activeSessionId={activeTab?.sessionId ?? null}
+                  onOpen={openSession}
+                  onNew={() => openEditor("new")}
+                  onEdit={(s) => openEditor(s)}
+                  onDelete={(s) => setDeleting(s)}
+                  onDuplicate={duplicateSession}
+                  onArrange={arrangeSessions}
+                  onKnownHosts={() => setShowKnownHosts(true)}
+                  onAbout={() => setShowAbout(true)}
+                  onSettings={() => setShowSettings(true)}
+                  onImport={importSshConfig}
+                  onImportSessions={importSessionsJson}
+                  onExportSessions={exportSessionsJson}
+                  onToast={toast}
+                  onCollapse={() => setSidebarOpen(false)}
+                  onShowFiles={showFilesPanel}
+                  filesAvailable={canShowFiles}
+                  showFilesSwitch={filePanelSide === "left"}
+                  fontScale={uiScales.sidebar}
+                />
+              ) : (
+                <aside
+                  className="sidebar-rail"
+                  aria-label="已收起的侧边栏"
+                  data-zoom-region="sidebar"
+                  style={{ "--ui-scale": uiScales.sidebar } as CSSProperties}
+                >
+                  <button
+                    type="button"
+                    className="sidebar-rail-expand"
+                    onClick={() => setSidebarOpen(true)}
+                    title={`展开侧边栏（${IS_MAC ? "⌘B" : "Ctrl+Shift+B"}）`}
+                    aria-label="展开侧边栏"
+                  >
+                    <BrandMark className="brand-mark sidebar-rail-mark" />
+                    <span className="sidebar-rail-chev" aria-hidden="true">
+                      <IconChevron size={13} />
+                    </span>
+                    <span className="sidebar-rail-label">连接列表</span>
+                    {sessions.length > 0 && (
+                      <span className="sidebar-rail-count">{sessions.length}</span>
+                    )}
+                  </button>
+                </aside>
+              )}
+            </div>
+          </div>
+          {sidebarOpen && (
+            <div
+              className="left-dock-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖动调整连接列表宽度"
+              aria-valuemin={DOCK_MIN_W}
+              aria-valuemax={DOCK_MAX_W}
+              aria-valuenow={sidebarWidth}
+              tabIndex={0}
+              title="拖动或使用左右方向键调整宽度"
+              onKeyDown={(ev) => nudgeDockWidth(ev, "left", "sidebar")}
+              onPointerDown={(ev) => startDockResize(ev, "left", "sidebar")}
+            />
+          )}
+        </div>
       )}
 
       <div className="main">
@@ -1134,7 +1506,12 @@ export default function App() {
                     minHeight: 0,
                   }}
                 >
-                  <div className="term-area">
+                  <div
+                    className="term-area"
+                    data-zoom-region={
+                      s.kind === "ssh" || s.kind === "local" ? "terminal" : undefined
+                    }
+                  >
                     {s.kind === "vnc" ? (
                       <Suspense
                         fallback={
@@ -1192,27 +1569,6 @@ export default function App() {
                       />
                     )}
                   </div>
-                  {s.kind === "ssh" && t.showSftp && (
-                    <SftpPanel
-                      termId={t.id}
-                      active={isActive}
-                      ready={t.status === "open" || t.status === "closed"}
-                      initialPath={t.home}
-                      label={s.name}
-                      subtitle={s.user ? `${s.user}@${s.host}` : s.host}
-                      onToast={toast}
-                      onClose={() => patchTab(t.id, { showSftp: false })}
-                    />
-                  )}
-                  {s.kind === "local" && t.showSftp && (
-                    <LocalFilesPanel
-                      active={isActive}
-                      label={s.name}
-                      subtitle="本机文件系统"
-                      onToast={toast}
-                      onClose={() => patchTab(t.id, { showSftp: false })}
-                    />
-                  )}
                 </div>
               );
             })
@@ -1267,20 +1623,46 @@ export default function App() {
                 />
               </>
             )}
-          {activeTab?.status === "open" && (
-            <>
-              <span className="sep status-res-sep" />
-              <ResourceMonitor
-                termId={activeTab?.id ?? ""}
-                remote={activeSession?.kind === "ssh"}
-              />
-            </>
-          )}
+          {activeTab?.status === "open" &&
+            activeSession &&
+            (activeSession.kind === "ssh" || activeSession.kind === "local") && (
+              <>
+                <span className="sep status-res-sep" />
+                <ResourceMonitor
+                  termId={activeTab?.id ?? ""}
+                  remote={activeSession.kind === "ssh"}
+                />
+              </>
+            )}
           <span className="sep status-encoding-sep" />
           <span className="status-encoding">UTF-8</span>
           <span className="sep status-tab-sep" />
           <span className="status-tabcount">{tabs.length} 个窗口</span>
         </div>
+      </div>
+
+      <div
+        className={`file-dock ${filePanelSide}${dockResizing === "file" ? " resizing" : ""}`}
+        style={{ width: fileWidth, display: filesActive ? "flex" : "none" }}
+      >
+        <div className="left-dock-body">{filePanels}</div>
+        <div
+          className="left-dock-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整文件管理宽度"
+          aria-valuemin={DOCK_MIN_W}
+          aria-valuemax={DOCK_MAX_W}
+          aria-valuenow={fileWidth}
+          tabIndex={0}
+          title="拖动或使用左右方向键调整宽度"
+          onKeyDown={(ev) =>
+            nudgeDockWidth(ev, filePanelSide === "left" ? "left" : "right", "file")
+          }
+          onPointerDown={(ev) =>
+            startDockResize(ev, filePanelSide === "left" ? "left" : "right", "file")
+          }
+        />
       </div>
 
       {editing && (
@@ -1440,6 +1822,18 @@ export default function App() {
       )}
 
       {showAbout && <AboutDialog onClose={() => setShowAbout(false)} />}
+
+      {showSettings && (
+        <SettingsDialog
+          uiScales={uiScales}
+          onUiScaleChange={changeUiScale}
+          tabLayout={tabLayout}
+          onTabLayoutChange={setTabLayout}
+          filePanelSide={filePanelSide}
+          onFilePanelSideChange={setFilePanelSide}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
 
       <div className="toasts">
         {toasts.map((t) => (

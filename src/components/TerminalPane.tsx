@@ -7,14 +7,17 @@ import type { OpenInfo, Session, Tab, TabStatus } from "../types";
 import { api, errText } from "../lib/api";
 import { attachTerm, bytesToB64 } from "../lib/bus";
 import {
+  getTermFontScale,
   getTermFontSize,
   getTermTimestamps,
-  resetTermFontSize,
-  setTermFontSize,
+  resetTermFontScale,
+  setTermFontScale,
   TERM_FONT_EVENT,
-  TERM_FONT_MAX,
-  TERM_FONT_MIN,
+  TERM_SCALE_MAX,
+  TERM_SCALE_MIN,
+  TERM_SCALE_STEP,
   TERM_STAMP_EVENT,
+  termFontSizeForScale,
   toggleTermTimestamps,
 } from "../lib/prefs";
 import {
@@ -125,7 +128,7 @@ export function TerminalPane({
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<{ index: number; count: number } | null>(null);
-  const [fontSize, setFontSize] = useState(getTermFontSize());
+  const [termScale, setTermScale] = useState(getTermFontScale());
   const [stampsOn, setStampsOn] = useState(getTermTimestamps());
 
   // 输入行跟踪与命令中文提示
@@ -353,10 +356,10 @@ export function TerminalPane({
 
     // 字号变化（本面板或其它面板触发）时同步重排
     const onFont = (ev: Event) => {
-      const size = (ev as CustomEvent<number>).detail;
-      if (!Number.isFinite(size)) return;
-      term.options.fontSize = size;
-      setFontSize(size);
+      const scale = (ev as CustomEvent<number>).detail;
+      if (!Number.isFinite(scale)) return;
+      term.options.fontSize = termFontSizeForScale(scale);
+      setTermScale(scale);
       tryFit();
       api.terminalResize(tab.id, term.cols, term.rows).catch(() => {});
       if (hintRef.current) refreshHint();
@@ -548,21 +551,6 @@ export function TerminalPane({
         openSearch();
         return false;
       }
-      if (key === "=" || key === "+") {
-        e.preventDefault();
-        setTermFontSize(getTermFontSize() + 1);
-        return false;
-      }
-      if (key === "-" || key === "_") {
-        e.preventDefault();
-        setTermFontSize(getTermFontSize() - 1);
-        return false;
-      }
-      if (key === "0") {
-        e.preventDefault();
-        resetTermFontSize();
-        return false;
-      }
       if (key === "c" && term.hasSelection()) {
         writeClipboard(term.getSelection()).catch(() => {});
         return false;
@@ -697,8 +685,12 @@ export function TerminalPane({
     termRef.current?.focus();
   };
 
+  const showFontToast = (scale: number) => {
+    onToast(`终端字号 ${Math.round(scale * 100)}%`);
+  };
+
   const zoomFont = (delta: number) => {
-    setTermFontSize(getTermFontSize() + delta);
+    showFontToast(setTermFontScale(getTermFontScale() + delta));
   };
 
   const handleContextMenu = (ev: ReactMouseEvent) => {
@@ -788,19 +780,19 @@ export function TerminalPane({
           onSelect: openSearch,
         },
         {
-          label: `放大字号（${fontSize}px）`,
-          disabled: fontSize >= TERM_FONT_MAX,
-          onSelect: () => zoomFont(1),
+          label: `放大字号（${Math.round(termScale * 100)}%）`,
+          disabled: termScale >= TERM_SCALE_MAX - 1e-6,
+          onSelect: () => zoomFont(TERM_SCALE_STEP),
         },
         {
           label: "缩小字号",
-          disabled: fontSize <= TERM_FONT_MIN,
-          onSelect: () => zoomFont(-1),
+          disabled: termScale <= TERM_SCALE_MIN + 1e-6,
+          onSelect: () => zoomFont(-TERM_SCALE_STEP),
         },
         {
           label: "重置字号",
-          disabled: fontSize === 13,
-          onSelect: () => resetTermFontSize(),
+          disabled: Math.abs(termScale - 1) < 1e-6,
+          onSelect: () => showFontToast(resetTermFontScale()),
         },
         {
           label: stampsOn ? "行时间戳：已开启" : "行时间戳：已关闭",

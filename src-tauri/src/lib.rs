@@ -25,6 +25,7 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             migrate_legacy_data(&dir);
             std::fs::create_dir_all(&dir)?;
+            tighten_credentials_permissions(&dir);
             app.manage(AppState::load(dir));
             Ok(())
         })
@@ -125,12 +126,47 @@ fn migrate_legacy_data(dir: &std::path::Path) {
     for name in ["sessions.json", "known_hosts.json", "credentials.enc", "credentials.key"] {
         let src = old.join(name);
         let dst = dir.join(name);
-        if !src.is_file() || dst.exists() {
+        if !src.is_file() {
+            continue;
+        }
+        if dst.exists() {
+            if matches!(name, "credentials.enc" | "credentials.key") {
+                restrict_credentials_permissions(&dst);
+            }
             continue;
         }
         if let Err(e) = std::fs::copy(&src, &dst) {
             eprintln!("[acshell] 迁移旧数据 {name} 失败：{e}");
+        } else if matches!(name, "credentials.enc" | "credentials.key") {
+            // 凭据文件复制后显式收紧权限，避免继承宽松权限
+            restrict_credentials_permissions(&dst);
         }
+    }
+}
+
+/// 每次启动都收紧数据目录中已有凭据文件的权限，覆盖已经完成过迁移的旧安装。
+fn tighten_credentials_permissions(dir: &std::path::Path) {
+    for name in ["credentials.enc", "credentials.key"] {
+        let path = dir.join(name);
+        if path.is_file() {
+            restrict_credentials_permissions(&path);
+        }
+    }
+}
+
+fn restrict_credentials_permissions(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) =
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        {
+            eprintln!("[acshell] 收紧凭据文件权限失败：{e}");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 
@@ -151,10 +187,50 @@ mod tests {
         assert_eq!(std::fs::read_to_string(new.join("sessions.json")).unwrap(), "[]");
         assert_eq!(std::fs::read_to_string(new.join("credentials.enc")).unwrap(), "secret");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(new.join("credentials.enc"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
         // 新目录已有数据后不再覆盖
         std::fs::write(old.join("sessions.json"), "[1]").unwrap();
         migrate_legacy_data(&new);
         assert_eq!(std::fs::read_to_string(new.join("sessions.json")).unwrap(), "[]");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tightens_existing_credentials_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("acshell-perms-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 模拟旧版本已经迁移过的数据目录：sessions 已存在，凭据权限仍较宽松
+        std::fs::write(dir.join("sessions.json"), "[]").unwrap();
+        for name in ["credentials.enc", "credentials.key"] {
+            let path = dir.join(name);
+            std::fs::write(&path, "secret").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        migrate_legacy_data(&dir);
+        tighten_credentials_permissions(&dir);
+
+        for name in ["credentials.enc", "credentials.key"] {
+            let mode = std::fs::metadata(dir.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

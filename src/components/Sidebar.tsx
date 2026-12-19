@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type DragEvent } from "react";
+import { useEffect, useMemo, useState, type CSSProperties, type DragEvent } from "react";
 import type { Session } from "../types";
 import { sessionSubtitle } from "../lib/format";
 import { copyToClipboard, openContextMenu } from "./ContextMenu";
@@ -12,6 +12,7 @@ import {
   IconPlus,
   IconSearch,
   IconServer,
+  IconSettings,
   IconShield,
   IconTerminal,
   IconTrash,
@@ -98,8 +99,13 @@ export function Sidebar({
   onExportSessions,
   onKnownHosts,
   onAbout,
+  onSettings,
   onToast,
   onCollapse,
+  onShowFiles,
+  filesAvailable,
+  showFilesSwitch = true,
+  fontScale = 1,
 }: {
   sessions: Session[];
   activeSessionId: string | null;
@@ -114,8 +120,13 @@ export function Sidebar({
   onExportSessions: () => void;
   onKnownHosts: () => void;
   onAbout: () => void;
+  onSettings: () => void;
   onToast: (text: string, tone?: "info" | "ok" | "error") => void;
   onCollapse: () => void;
+  onShowFiles?: () => void;
+  filesAvailable?: boolean;
+  showFilesSwitch?: boolean;
+  fontScale?: number;
 }) {
   const [query, setQuery] = useState("");
   const [dragId, setDragId] = useState<string | null>(null);
@@ -316,7 +327,11 @@ export function Sidebar({
   }
 
   return (
-    <aside className="sidebar">
+    <aside
+      className="sidebar"
+      data-zoom-region="sidebar"
+      style={{ "--ui-scale": fontScale } as CSSProperties}
+    >
       <div className="brand">
         <BrandMark />
         <div className="brand-text">
@@ -332,6 +347,18 @@ export function Sidebar({
         >
           <IconChevron size={14} />
         </button>
+        {onShowFiles && showFilesSwitch && (
+          <button
+            type="button"
+            className="brand-action brand-switch"
+            onClick={onShowFiles}
+            disabled={!filesAvailable}
+            title={filesAvailable ? "切换到文件管理" : "当前标签不支持文件管理"}
+            aria-label="切换到文件管理"
+          >
+            <IconFolder size={14} />
+          </button>
+        )}
       </div>
 
       <div className="side-actions">
@@ -550,8 +577,8 @@ export function Sidebar({
       </div>
 
       <div className="side-footer">
-        <button className="btn" onClick={onImport} title="导入 ~/.ssh/config 里的 Host">
-          <IconFolder size={13} /> 导入配置
+        <button className="btn" onClick={onSettings} title="设置 · 终端与界面外观">
+          <IconSettings size={13} /> 设置
         </button>
         <button className="btn" onClick={onKnownHosts} title="管理已信任的主机指纹">
           <IconShield size={13} /> 已知主机

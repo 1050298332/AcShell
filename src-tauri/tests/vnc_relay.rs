@@ -35,9 +35,34 @@ async fn relay_bridges_websocket_and_tcp() {
     let relay = acshell_lib::vnc::start("127.0.0.1", target).await.unwrap();
     let port = relay.port;
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
-        .await
-        .expect("应能连接到本机中继");
+    // 没有正确 token 的连接必须被拒绝
+    let denied = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/"))
+        .await;
+    match denied {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN);
+        }
+        other => panic!("缺少访问令牌时应返回 403，实际为 {other:?}"),
+    }
+
+    // token 不匹配同样必须被拒绝
+    let wrong = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/ws/wrong-token"
+    ))
+    .await;
+    match wrong {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN);
+        }
+        other => panic!("错误访问令牌时应返回 403，实际为 {other:?}"),
+    }
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/ws/{}",
+        relay.token
+    ))
+    .await
+    .expect("携带正确 token 应能连接到本机中继");
 
     ws.send(Message::binary(b"hello vnc".to_vec()))
         .await
@@ -63,11 +88,12 @@ async fn relay_bridges_websocket_and_tcp() {
     }
     assert_eq!(received, big);
 
+    let token = relay.token.clone();
     drop(ws);
     relay.shutdown();
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let again = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/")).await;
+    let again = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws/{token}")).await;
     assert!(again.is_err(), "中继停止后不应再接受连接");
 }
 

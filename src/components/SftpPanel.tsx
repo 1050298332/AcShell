@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { FileEntry } from "../types";
@@ -44,7 +44,8 @@ import {
   IconTrash,
   IconUp,
   IconUpload,
-  IconClose,
+  IconServer,
+  IconDockSide,
 } from "./Icons";
 
 function parentOf(path: string): string {
@@ -72,6 +73,9 @@ export function SftpPanel({
   subtitle,
   onToast,
   onClose,
+  filePanelSide,
+  onToggleFilePanelSide,
+  fontScale = 1,
 }: {
   termId: string;
   active: boolean;
@@ -81,6 +85,9 @@ export function SftpPanel({
   subtitle?: string;
   onToast: (text: string, tone?: "info" | "ok" | "error") => void;
   onClose: () => void;
+  filePanelSide: "left" | "right";
+  onToggleFilePanelSide: () => void;
+  fontScale?: number;
 }) {
   const [path, setPath] = useState(".");
   const [input, setInput] = useState(".");
@@ -399,7 +406,11 @@ export function SftpPanel({
           : `粘贴 ${clip.name}（${clip.mode === "cut" ? "移动" : "复制"}）`;
 
   return (
-    <div className={`sftp ${dragging ? "dragging" : ""}`}>
+    <div
+      className={`sftp ${dragging ? "dragging" : ""}`}
+      data-zoom-region="files"
+      style={{ "--ui-scale": fontScale } as CSSProperties}
+    >
       {dragging && <div className="drop-veil">松开鼠标，上传到当前目录</div>}
       <div className="sftp-head">
         <div className="sftp-titlebar">
@@ -429,8 +440,26 @@ export function SftpPanel({
           >
             <IconRefresh size={13} />
           </button>
-          <button className="icon-btn" title="收起文件面板" onClick={onClose}>
-            <IconClose size={13} />
+          <button
+            type="button"
+            className="dock-side-btn"
+            onClick={onToggleFilePanelSide}
+            title={
+              filePanelSide === "left"
+                ? "文件管理显示在左侧，点击切换到右侧"
+                : "文件管理显示在右侧，点击切换到左侧"
+            }
+            aria-label="切换文件管理显示在左侧或右侧"
+          >
+            <IconDockSide side={filePanelSide} size={13} />
+            <span>{filePanelSide === "left" ? "左侧" : "右侧"}</span>
+          </button>
+          <button
+            className="icon-btn dock-switch-btn"
+            title={filePanelSide === "left" ? "切换到连接列表" : "收起文件面板"}
+            onClick={onClose}
+          >
+            <IconServer size={13} />
           </button>
         </div>
 

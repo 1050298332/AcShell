@@ -166,6 +166,7 @@ pub struct OpenInfo {
 #[serde(rename_all = "camelCase")]
 pub struct VncInfo {
     pub ws_port: u16,
+    pub token: String,
 }
 
 /// RDP 引擎启动信息。前端用它构造 `ws://127.0.0.1:<port>/ws/<token>`。

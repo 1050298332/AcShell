@@ -67,6 +67,7 @@ function Spark({ values, color }: { values: number[]; color: string }) {
 }
 
 /// 底部状态栏的资源使用情况：SSH 会话采集远端服务器，本机终端采集本机。
+/// RDP / VNC 会话没有远端资源采集通道，不渲染此组件。
 export function ResourceMonitor({
   termId,
   remote,

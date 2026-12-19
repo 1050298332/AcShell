@@ -11,6 +11,10 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse, Request, Response,
+};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -23,6 +27,8 @@ const MAX_WS_FRAME: usize = 128 << 20;
 pub struct VncRelay {
     /// 给前端连接的本地端口（127.0.0.1）
     pub port: u16,
+    /// 每次启动生成的访问令牌；前端连接 `ws://127.0.0.1:<port>/ws/<token>`
+    pub token: String,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -60,6 +66,8 @@ pub async fn start(host: &str, port: u16) -> Result<VncRelay> {
         .context("无法在本机回环地址上创建 VNC 中继")?;
     let bound = listener.local_addr()?.port();
     let host = host.to_string();
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let task_token = token.clone();
     let (tx, mut rx) = tokio::sync::oneshot::channel();
 
     let task = tokio::spawn(async move {
@@ -72,9 +80,10 @@ pub async fn start(host: &str, port: u16) -> Result<VncRelay> {
                     match accepted {
                         Ok((client, _)) => {
                             let host = host.clone();
+                            let token = task_token.clone();
                             let server = first.take();
                             conns.spawn(async move {
-                                if let Err(e) = bridge(client, &host, port, server).await {
+                                if let Err(e) = bridge(client, &host, port, server, &token).await {
                                     eprintln!("[vnc] 中继连接结束：{e:#}");
                                 }
                             });
@@ -93,6 +102,7 @@ pub async fn start(host: &str, port: u16) -> Result<VncRelay> {
 
     Ok(VncRelay {
         port: bound,
+        token,
         stop: Some(tx),
         task,
     })
@@ -111,14 +121,28 @@ async fn bridge(
     host: &str,
     port: u16,
     server: Option<TcpStream>,
+    token: &str,
 ) -> Result<()> {
     let _ = client.set_nodelay(true);
     let mut config = WebSocketConfig::default();
     config.max_message_size = Some(MAX_WS_FRAME);
     config.max_frame_size = Some(MAX_WS_FRAME);
-    let ws = tokio_tungstenite::accept_async_with_config(client, Some(config))
-        .await
-        .context("WebSocket 握手失败")?;
+    let expected = format!("/ws/{token}");
+    let ws = tokio_tungstenite::accept_hdr_async_with_config(
+        client,
+        move |req: &Request, resp: Response| {
+            if req.uri().path() == expected {
+                Ok(resp)
+            } else {
+                let mut denial = ErrorResponse::new(Some("forbidden".to_string()));
+                *denial.status_mut() = StatusCode::FORBIDDEN;
+                Err(denial)
+            }
+        },
+        Some(config),
+    )
+    .await
+    .context("WebSocket 握手失败")?;
 
     let tcp = match server {
         Some(tcp) => tcp,

@@ -52,7 +52,7 @@ export function VncPane({
           return;
         }
 
-        rfb = new RFB(view, `ws://127.0.0.1:${info.wsPort}`, {
+        rfb = new RFB(view, `ws://127.0.0.1:${info.wsPort}/ws/${info.token}`, {
           credentials: tab.credentials,
           shared: true,
         });

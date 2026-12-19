@@ -89,6 +89,7 @@ export interface OpenInfo {
 /** VNC 中继启动信息 */
 export interface VncInfo {
   wsPort: number;
+  token: string;
 }
 
 /** RDP 引擎启动信息 */
