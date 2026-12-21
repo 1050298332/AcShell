@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { Terminal, type IMarker } from "@xterm/xterm";
+import { Terminal, type IMarker, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
@@ -26,7 +26,20 @@ import {
   type CommandInfo,
   type ShellFlavor,
 } from "../lib/commands";
+import {
+  analyzeCommandRisk,
+  stripShellPrompt,
+  type CommandRiskResult,
+} from "../lib/commandRisk";
+import { CommandRiskDialog } from "./CommandRiskDialog";
 import { readClipboard, writeClipboard } from "../lib/clipboard";
+import {
+  getThemePalette,
+  hexToRgba,
+  mixHex,
+  THEME_EVENT,
+  type ThemePalette,
+} from "../lib/theme";
 import { copyToClipboard, openContextMenu } from "./ContextMenu";
 import {
   IconBook,
@@ -48,29 +61,31 @@ interface HintState {
   above: boolean;
 }
 
-const THEME = {
-  background: "#080b10",
-  foreground: "#d5dde8",
-  cursor: "#38d9a9",
-  cursorAccent: "#080b10",
-  selectionBackground: "rgba(56, 217, 169, 0.28)",
-  black: "#1b2431",
-  red: "#ff6b6b",
-  green: "#38d9a9",
-  yellow: "#ffb454",
-  blue: "#5aa9ff",
-  magenta: "#c792ea",
-  cyan: "#66e0d0",
-  white: "#c9d4e2",
-  brightBlack: "#4b5b6e",
-  brightRed: "#ff8f8f",
-  brightGreen: "#63e6bf",
-  brightYellow: "#ffc97a",
-  brightBlue: "#82bcff",
-  brightMagenta: "#dbb2ff",
-  brightCyan: "#8deadf",
-  brightWhite: "#f0f6ff",
-};
+function terminalThemeFor(palette: ThemePalette): ITheme {
+  return {
+    background: palette.bg,
+    foreground: palette.text,
+    cursor: palette.accent,
+    cursorAccent: palette.bg,
+    selectionBackground: hexToRgba(palette.accent, 0.28),
+    black: palette.line,
+    red: palette.danger,
+    green: palette.accent,
+    yellow: palette.warn,
+    blue: palette.info,
+    magenta: "#c792ea",
+    cyan: mixHex(palette.accent, palette.info, 0.55),
+    white: palette.textDim,
+    brightBlack: palette.muted,
+    brightRed: mixHex(palette.danger, "#ffffff", 0.28),
+    brightGreen: mixHex(palette.accent, "#ffffff", 0.28),
+    brightYellow: mixHex(palette.warn, "#ffffff", 0.22),
+    brightBlue: mixHex(palette.info, "#ffffff", 0.22),
+    brightMagenta: "#dbb2ff",
+    brightCyan: mixHex(mixHex(palette.accent, palette.info, 0.55), "#ffffff", 0.2),
+    brightWhite: mixHex(palette.text, "#ffffff", 0.22),
+  };
+}
 
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -130,6 +145,9 @@ export function TerminalPane({
   const [result, setResult] = useState<{ index: number; count: number } | null>(null);
   const [termScale, setTermScale] = useState(getTermFontScale());
   const [stampsOn, setStampsOn] = useState(getTermTimestamps());
+  const [riskPrompt, setRiskPrompt] = useState<CommandRiskResult | null>(null);
+  const riskOpenRef = useRef(false);
+  const riskActionsRef = useRef<{ confirm: () => void; cancel: () => void } | null>(null);
 
   // 输入行跟踪与命令中文提示
   const lineRef = useRef("");
@@ -147,6 +165,9 @@ export function TerminalPane({
     if (!host) return;
     lineRef.current = "";
     hintRef.current = null;
+    riskOpenRef.current = false;
+    riskActionsRef.current = null;
+    setRiskPrompt(null);
     setHint(null);
 
     const term = new Terminal({
@@ -155,7 +176,7 @@ export function TerminalPane({
       fontSize: getTermFontSize(),
       lineHeight: 1.25,
       fontFamily: MONO,
-      theme: THEME,
+      theme: terminalThemeFor(getThemePalette()),
       scrollback: 20000,
       macOptionIsMeta: true,
       allowTransparency: false,
@@ -367,6 +388,17 @@ export function TerminalPane({
     };
     window.addEventListener(TERM_FONT_EVENT, onFont);
 
+    // 主题文字配色变化时立即刷新终端与搜索高亮
+    const onThemeChange = () => {
+      try {
+        term.options.theme = terminalThemeFor(getThemePalette());
+        term.refresh(0, Math.max(0, term.rows - 1));
+      } catch {
+        /* 终端未就绪时忽略 */
+      }
+    };
+    window.addEventListener(THEME_EVENT, onThemeChange);
+
     // 密码提示检测：远端 / 本地 shell 读取密码时关闭回显，
     // 根据输出末尾提示进入密码输入状态，期间清空并屏蔽命令提示框。
     const decoder = new TextDecoder("utf-8");
@@ -508,7 +540,118 @@ export function TerminalPane({
     };
     completeRef.current = completeCommand;
 
+    // 当前终端光标所在行的输入内容（用于识别上下键调出的历史命令）
+    const readBufferInput = () => {
+      try {
+        const buf = term.buffer.active;
+        if (buf.type !== "normal") return "";
+        const line = buf.getLine(buf.baseY + buf.cursorY);
+        if (!line) return "";
+        const text = line.translateToString(false, 0, Math.max(0, buf.cursorX));
+        return stripShellPrompt(text);
+      } catch {
+        return "";
+      }
+    };
+
+    // 模拟应用 input 后实际会执行的各行命令（回车 / 粘贴多行），保持与 trackLine 相同的光标规则
+    const collectExecutedLines = (data: string): string[] => {
+      const executed: string[] = [];
+      let temp = lineRef.current;
+      for (let i = 0; i < data.length; i++) {
+        const ch = data[i];
+        if (ch === "\x1b") {
+          if (i + 1 < data.length && (data[i + 1] === "[" || data[i + 1] === "O")) {
+            i += 2;
+            while (i < data.length && !/[A-Za-z~]/.test(data[i])) i++;
+            // 上下键切换历史命令时，shell 会替换当前行；清空跟踪内容，
+            // 回车时再由终端缓冲区读取真实命令行。
+            if (data[i] === "A" || data[i] === "B") temp = "";
+          }
+          continue;
+        }
+        if (ch === "\r" || ch === "\n") {
+          executed.push(temp);
+          temp = "";
+        } else if (ch === "\x7f" || ch === "\b") {
+          temp = temp.slice(0, -1);
+        } else if (ch === "\x03" || ch === "\x15") {
+          temp = "";
+        } else if (ch === "\x17") {
+          temp = temp.replace(/\S+\s*$/, "");
+        } else if (ch === "\t" || ch.charCodeAt(0) < 32) {
+          // ignore
+        } else {
+          temp += ch;
+        }
+      }
+      return executed;
+    };
+
+    const detectRisk = (data: string): CommandRiskResult | null => {
+      if (passMode) return null;
+      const executed = collectExecutedLines(data);
+      for (const line of executed) {
+        const command = stripShellPrompt(line.trim());
+        if (!command) {
+          // 当前行没有可跟踪的输入（例如上下键调出历史命令），
+          // 回车时从终端缓冲区读取光标所在行的真实命令。
+          const buffered = readBufferInput();
+          if (buffered) {
+            const risk = analyzeCommandRisk(buffered);
+            if (risk) return risk;
+          }
+          continue;
+        }
+        const risk = analyzeCommandRisk(command);
+        if (risk) return risk;
+      }
+      return null;
+    };
+
+    let pendingRiskData: string | null = null;
+    const showRiskPrompt = (risk: CommandRiskResult, data: string) => {
+      pendingRiskData = data;
+      riskOpenRef.current = true;
+      riskActionsRef.current = {
+        confirm: () => {
+          const pending = pendingRiskData;
+          pendingRiskData = null;
+          riskOpenRef.current = false;
+          riskActionsRef.current = null;
+          setRiskPrompt(null);
+          if (pending != null) {
+            trackLine(pending);
+            writeClient(pending);
+          }
+          try {
+            term.focus();
+          } catch {
+            /* ignore */
+          }
+        },
+        cancel: () => {
+          pendingRiskData = null;
+          riskOpenRef.current = false;
+          riskActionsRef.current = null;
+          setRiskPrompt(null);
+          try {
+            term.focus();
+          } catch {
+            /* ignore */
+          }
+        },
+      };
+      setRiskPrompt(risk);
+    };
+
     const dispData = term.onData((data) => {
+      if (riskOpenRef.current) return;
+      const risk = detectRisk(data);
+      if (risk) {
+        showRiskPrompt(risk, data);
+        return;
+      }
       trackLine(data);
       writeClient(data);
     });
@@ -517,6 +660,7 @@ export function TerminalPane({
     const onInsert = (ev: Event) => {
       const detail = (ev as CustomEvent<{ termId: string; text: string }>).detail;
       if (!detail || detail.termId !== tab.id || !detail.text) return;
+      if (riskOpenRef.current) return;
       writeClient(detail.text);
       lineRef.current += detail.text;
       refreshHint();
@@ -603,6 +747,7 @@ export function TerminalPane({
       window.removeEventListener("acshell:terminal-insert", onInsert);
       window.removeEventListener(TERM_FONT_EVENT, onFont);
       window.removeEventListener(TERM_STAMP_EVENT, onStampPref);
+      window.removeEventListener(THEME_EVENT, onThemeChange);
       stampSubs.forEach((d) => d.dispose());
       if (stampSentinel && !stampSentinel.isDisposed) stampSentinel.dispose();
       stampLayer.remove();
@@ -655,15 +800,16 @@ export function TerminalPane({
       setResult(null);
       return;
     }
+    const palette = getThemePalette();
     const options = {
       caseSensitive: false,
       wholeWord: false,
       incremental,
       decorations: {
-        matchBackground: "#2b4a3d",
-        matchOverviewRuler: "#38d9a9",
-        activeMatchBackground: "#ffb454",
-        activeMatchColorOverviewRuler: "#ffb454",
+        matchBackground: hexToRgba(palette.accent, 0.28),
+        matchOverviewRuler: palette.accent,
+        activeMatchBackground: palette.warn,
+        activeMatchColorOverviewRuler: palette.warn,
       },
     };
     if (backwards) search.findPrevious(text, options);
@@ -980,6 +1126,13 @@ export function TerminalPane({
             </div>
           </div>
         </div>
+      )}
+      {riskPrompt && (
+        <CommandRiskDialog
+          risk={riskPrompt}
+          onConfirm={() => riskActionsRef.current?.confirm()}
+          onClose={() => riskActionsRef.current?.cancel()}
+        />
       )}
     </>
   );

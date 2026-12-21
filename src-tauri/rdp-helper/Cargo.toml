@@ -1,6 +1,6 @@
 [package]
 name = "acshell-rdp-helper"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "AcShell RDP 引擎（独立进程 sidecar）"
 license = "MIT"

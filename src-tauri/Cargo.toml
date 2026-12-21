@@ -1,6 +1,6 @@
 [package]
 name = "acshell"
-version = "0.1.4"
+version = "0.1.5"
 description = "AcShell · 艾壳终端 —— 国产 SSH / SFTP 终端工作台"
 authors = ["Aclles"]
 license = "MIT"

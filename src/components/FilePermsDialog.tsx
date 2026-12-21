@@ -2,7 +2,9 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { AccountLists, FileEntry, FileMeta } from "../types";
 import { errText } from "../lib/api";
 import { PERM_COLS, PERM_PRESETS, PERM_ROWS, formatMode, formatOctal, parseOctal } from "../lib/perms";
+import { permissionChangeRisks, protectedPathReason } from "../lib/fileRisk";
 import { Modal } from "./Modal";
+import { FileRiskConfirmDialog } from "./FileOpDialogs";
 import { IconShield } from "./Icons";
 
 /**
@@ -47,6 +49,11 @@ export function FilePermsDialog({
   const [lists, setLists] = useState<AccountLists | null>(null);
   const [accountsLoading, setAccountsLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [riskConfirm, setRiskConfirm] = useState<{
+    risks: string[];
+    changes: string[];
+    recursive: boolean;
+  } | null>(null);
 
   const userListId = useId();
   const groupListId = useId();
@@ -140,22 +147,8 @@ export function FilePermsDialog({
   const ownerUid = resolvedId(owner, "user");
   const groupGid = resolvedId(group, "group");
 
-  async function apply() {
-    if (!meta || busy || !dirty) return;
-    if (meta.unix) {
-      if (!octalValid) {
-        setError("八进制权限格式不正确（示例：644、755 或 0755）");
-        return;
-      }
-      if (ownerDirty && !owner.trim()) {
-        setError("所有者不能为空");
-        return;
-      }
-      if (groupDirty && !group.trim()) {
-        setError("所属组不能为空");
-        return;
-      }
-    }
+  async function executeApply() {
+    if (!meta || busy) return;
     setBusy(true);
     setError(null);
     const rec = meta.isDir && recursive;
@@ -192,6 +185,60 @@ export function FilePermsDialog({
     }
   }
 
+  function requestApply() {
+    if (!meta || busy || !dirty) return;
+    if (meta.unix) {
+      if (!octalValid) {
+        setError("八进制权限格式不正确（示例：644、755 或 0755）");
+        return;
+      }
+      if (ownerDirty && !owner.trim()) {
+        setError("所有者不能为空");
+        return;
+      }
+      if (groupDirty && !group.trim()) {
+        setError("所属组不能为空");
+        return;
+      }
+    }
+    const rec = meta.isDir && recursive;
+    const nextMode = meta.unix ? mode : readonly ? 0o444 : 0o666;
+    const nextOwner = ownerDirty ? owner.trim() : null;
+    const nextGroup = groupDirty ? group.trim() : null;
+    const risks = permissionChangeRisks({
+      path: entry.path,
+      isDir: meta.isDir,
+      unix: meta.unix,
+      modeDirty,
+      ownerDirty,
+      groupDirty,
+      recursive: rec,
+      nextMode,
+      nextOwner,
+      nextGroup,
+    });
+    if (risks.length > 0) {
+      const changes: string[] = [];
+      if (modeDirty) {
+        changes.push(
+          meta.unix
+            ? `权限：${formatOctal(meta.mode & 0o7777)} → ${formatOctal(nextMode)}`
+            : `只读属性：${readonly ? "设为只读" : "设为可读写"}`,
+        );
+      }
+      if (ownerDirty) {
+        changes.push(`所有者：${meta.owner || "—"} → ${nextOwner}`);
+      }
+      if (groupDirty) {
+        changes.push(`所属组：${meta.group || "—"} → ${nextGroup}`);
+      }
+      if (rec) changes.push("范围：递归应用到文件夹内所有内容");
+      setRiskConfirm({ risks, changes, recursive: rec });
+      return;
+    }
+    void executeApply();
+  }
+
   const accountsHint = accounts
     ? accountsLoading
       ? "正在读取用户 / 组候选列表…"
@@ -199,6 +246,38 @@ export function FilePermsDialog({
         ? `候选账号：${lists.users.length} 个用户 · ${lists.groups.length} 个组（输入框可搜索，也可直接填写名称或数字 ID）`
         : "未读取到账号候选列表，可直接填写用户名 / 组名或数字 UID / GID"
     : "";
+
+  if (riskConfirm && meta) {
+    const protectedReason = protectedPathReason(entry.path);
+    return (
+      <FileRiskConfirmDialog
+        title="确认权限 / 所有者修改"
+        subtitle={entry.name}
+        risks={riskConfirm.risks}
+        confirmLabel={riskConfirm.recursive ? "仍然递归应用" : "仍然应用"}
+        onClose={() => setRiskConfirm(null)}
+        onConfirm={() => {
+          setRiskConfirm(null);
+          void executeApply();
+        }}
+      >
+        <div className="file-op-target">
+          <IconShield size={15} />
+          <span className={`file-op-badge ${protectedReason ? "high" : ""}`}>
+            {protectedReason ? "敏感路径" : "目标路径"}
+          </span>
+          <code title={entry.path}>{entry.path}</code>
+        </div>
+        <div className="perm-risk-changes">
+          {riskConfirm.changes.map((item) => (
+            <div key={item} className="perm-risk-change">
+              {item}
+            </div>
+          ))}
+        </div>
+      </FileRiskConfirmDialog>
+    );
+  }
 
   return (
     <Modal
@@ -215,7 +294,7 @@ export function FilePermsDialog({
             </button>
             <button
               className="btn primary"
-              onClick={() => void apply()}
+              onClick={requestApply}
               disabled={busy || !dirty || (meta.unix && !octalValid)}
             >
               {busy ? "正在应用…" : meta.isDir && recursive ? "递归应用" : "应用"}

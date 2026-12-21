@@ -222,6 +222,36 @@ pub async fn create_file(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// 用系统默认浏览器打开外部链接，仅允许 http / https。
+pub fn open_url(url: &str) -> Result<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        bail!("不支持的链接：{url}");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .with_context(|| format!("无法打开链接：{url}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(url)
+            .spawn()
+            .with_context(|| format!("无法打开链接：{url}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .with_context(|| format!("无法打开链接（请确认已安装 xdg-open）：{url}"))?;
+    }
+    Ok(())
+}
+
 /// 用系统默认程序打开文件或目录。
 pub fn open_with_default(path: &str) -> Result<()> {
     let p = expand(path);

@@ -95,12 +95,8 @@ pub fn sessions_export(state: State<'_, AppState>, path: String) -> Result<usize
     Ok(list.len())
 }
 
-/// 从 JSON 导入会话（跳过已存在的 id），返回合并后的会话列表。
-#[tauri::command]
-pub fn sessions_import(state: State<'_, AppState>, path: String) -> Result<ImportResult, String> {
-    let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败：{e}"))?;
-    let parsed: Vec<Session> =
-        serde_json::from_str(&raw).map_err(|e| format!("不是有效的会话 JSON：{e}"))?;
+/// 把一批会话合并进现有列表（跳过已存在的 id），并清理失效跳板机引用。
+fn merge_sessions(state: &State<'_, AppState>, parsed: Vec<Session>) -> Result<ImportResult, String> {
     let mut imported = 0usize;
     let mut skipped = 0usize;
     {
@@ -142,6 +138,47 @@ pub fn sessions_import(state: State<'_, AppState>, path: String) -> Result<Impor
         imported,
         skipped,
     })
+}
+
+/// 从 JSON 导入会话（跳过已存在的 id），返回合并后的会话列表。
+#[tauri::command]
+pub fn sessions_import(state: State<'_, AppState>, path: String) -> Result<ImportResult, String> {
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败：{e}"))?;
+    let parsed: Vec<Session> =
+        serde_json::from_str(&raw).map_err(|e| format!("不是有效的会话 JSON：{e}"))?;
+    merge_sessions(&state, parsed)
+}
+
+/// 合并导入一批已解析的会话（供完整配置备份导入使用）。
+#[tauri::command]
+pub fn sessions_import_list(
+    state: State<'_, AppState>,
+    sessions: Vec<Session>,
+) -> Result<ImportResult, String> {
+    merge_sessions(&state, sessions)
+}
+
+/// 配置备份上限 8 MiB，避免误选超大文件卡住 WebView。
+const CONFIG_BACKUP_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 导出完整配置备份（内容由前端序列化为 JSON，不包含凭据）。
+#[tauri::command]
+pub fn config_export(path: String, json: String) -> Result<(), String> {
+    if json.len() as u64 > CONFIG_BACKUP_MAX_BYTES {
+        return Err("配置备份超过 8 MiB，无法导出".into());
+    }
+    crate::store::write_text(std::path::Path::new(&path), &json)
+        .map_err(|e| format!("导出配置失败：{e}"))
+}
+
+/// 读取配置备份文件文本，由前端校验并应用。
+#[tauri::command]
+pub fn config_import(path: String) -> Result<String, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读取配置文件失败：{e}"))?;
+    if meta.len() > CONFIG_BACKUP_MAX_BYTES {
+        return Err("配置文件超过 8 MiB，无法导入".into());
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("读取配置文件失败：{e}"))
 }
 
 #[tauri::command]
@@ -1771,6 +1808,11 @@ pub async fn local_create_file(path: String) -> Result<(), String> {
 #[tauri::command]
 pub fn local_open(path: String) -> Result<(), String> {
     localfs::open_with_default(&path).map_err(local_err)
+}
+
+#[tauri::command]
+pub fn open_url(url: String) -> Result<(), String> {
+    localfs::open_url(&url).map_err(local_err)
 }
 
 #[tauri::command]

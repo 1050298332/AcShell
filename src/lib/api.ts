@@ -9,6 +9,7 @@ import type {
   OpenInfo,
   RdpInfo,
   Session,
+  SessionImportResult,
   ServerTime,
   ShellCommandList,
   StoredSecret,
@@ -23,10 +24,12 @@ export const api = {
     invoke<Session[]>("sessions_reorder", { ids }),
   exportSessions: (path: string) => invoke<number>("sessions_export", { path }),
   importSessions: (path: string) =>
-    invoke<{ sessions: Session[]; imported: number; skipped: number }>(
-      "sessions_import",
-      { path },
-    ),
+    invoke<SessionImportResult>("sessions_import", { path }),
+  importSessionsList: (sessions: Session[]) =>
+    invoke<SessionImportResult>("sessions_import_list", { sessions }),
+  exportConfig: (path: string, json: string) =>
+    invoke<void>("config_export", { path, json }),
+  importConfig: (path: string) => invoke<string>("config_import", { path }),
   secretGet: (sessionId: string) =>
     invoke<StoredSecret | null>("secret_get", { sessionId }),
   secretSave: (sessionId: string, password: string, username?: string) =>
@@ -127,6 +130,8 @@ export const api = {
     invoke<string>("sftp_compress", { termId, path }),
   sftpExtract: (termId: string, path: string, dest?: string | null) =>
     invoke<string>("sftp_extract", { termId, path, dest: dest ?? null }),
+
+  openUrl: (url: string) => invoke<void>("open_url", { url }),
 
   localHome: () => invoke<string>("local_home"),
   localList: (path: string) => invoke<FileEntry[]>("local_list", { path }),

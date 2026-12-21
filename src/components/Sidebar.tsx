@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState, type CSSProperties, type DragEvent } from "react";
+import { useEffect, useMemo, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import type { Session } from "../types";
 import { sessionSubtitle } from "../lib/format";
+import { beginPointerDrag } from "../lib/pointerDrag";
 import { copyToClipboard, openContextMenu } from "./ContextMenu";
 import {
   IconChevron,
@@ -8,6 +9,7 @@ import {
   IconDownload,
   IconEdit,
   IconFolder,
+  IconGrip,
   IconInfo,
   IconPlus,
   IconSearch,
@@ -18,6 +20,7 @@ import {
   IconTrash,
   IconUpload,
 } from "./Icons";
+import type { ManagerMode } from "../lib/prefs";
 
 const COLLAPSED_GROUPS_KEY = "acshell.sidebar.collapsedGroups";
 
@@ -97,15 +100,16 @@ export function Sidebar({
   onImport,
   onImportSessions,
   onExportSessions,
+  onImportConfig,
+  onExportConfig,
   onKnownHosts,
   onAbout,
   onSettings,
   onToast,
   onCollapse,
-  onShowFiles,
-  filesAvailable,
-  showFilesSwitch = true,
   fontScale = 1,
+  managerMode = "pinned",
+  onManagerDragStart,
 }: {
   sessions: Session[];
   activeSessionId: string | null;
@@ -118,15 +122,16 @@ export function Sidebar({
   onImport: () => void;
   onImportSessions: () => void;
   onExportSessions: () => void;
+  onImportConfig: () => void;
+  onExportConfig: () => void;
   onKnownHosts: () => void;
   onAbout: () => void;
   onSettings: () => void;
   onToast: (text: string, tone?: "info" | "ok" | "error") => void;
   onCollapse: () => void;
-  onShowFiles?: () => void;
-  filesAvailable?: boolean;
-  showFilesSwitch?: boolean;
   fontScale?: number;
+  managerMode?: ManagerMode;
+  onManagerDragStart?: (ev: ReactPointerEvent) => void;
 }) {
   const [query, setQuery] = useState("");
   const [dragId, setDragId] = useState<string | null>(null);
@@ -265,65 +270,71 @@ export function Sidebar({
     onArrange(ordered, changed);
   }
 
-  function startDrag(ev: DragEvent, s: Session) {
-    if (searching) {
-      ev.preventDefault();
-      return;
+  function sessionDropTargetAt(x: number, y: number, dragged: Session) {
+    const el = document.elementFromPoint(x, y) as HTMLElement | null;
+    const sessionEl = el?.closest?.(".session-item[data-session-id]") as HTMLElement | null;
+    if (sessionEl) {
+      const id = sessionEl.dataset.sessionId;
+      const target = sessions.find((s) => s.id === id);
+      if (target && target.id !== dragged.id && canDropInto(dragged, groupKeyOf(target))) {
+        const r = sessionEl.getBoundingClientRect();
+        return {
+          kind: "session" as const,
+          session: target,
+          pos: (y < r.top + r.height / 2 ? "before" : "after") as "before" | "after",
+        };
+      }
+      return { kind: "none" as const };
     }
-    setDragId(s.id);
-    ev.dataTransfer.effectAllowed = "move";
-    ev.dataTransfer.setData("text/plain", s.id);
-  }
-
-  function overSession(ev: DragEvent, s: Session) {
-    if (!dragId || dragId === s.id) return;
-    const dragged = sessions.find((x) => x.id === dragId);
-    if (!dragged || !canDropInto(dragged, groupKeyOf(s))) return;
-    ev.preventDefault();
-    ev.dataTransfer.dropEffect = "move";
-    const r = ev.currentTarget.getBoundingClientRect();
-    const pos: "before" | "after" = ev.clientY < r.top + r.height / 2 ? "before" : "after";
-    if (dropTarget?.id !== s.id || dropTarget.pos !== pos) setDropTarget({ id: s.id, pos });
-    if (groupTarget) setGroupTarget(null);
-  }
-
-  function dropOnSession(ev: DragEvent, s: Session) {
-    ev.preventDefault();
-    ev.stopPropagation();
-    const dragged = dragId ? sessions.find((x) => x.id === dragId) : null;
-    if (!dragged || dragged.id === s.id) {
-      clearDrag();
-      return;
+    const groupEl = el?.closest?.(".group-label[data-group]") as HTMLElement | null;
+    if (groupEl) {
+      const group = groupEl.dataset.group ?? "";
+      if (canDropInto(dragged, group)) return { kind: "group" as const, group };
     }
-    const pos =
-      dropTarget?.id === s.id
-        ? dropTarget.pos
-        : (() => {
-            const r = ev.currentTarget.getBoundingClientRect();
-            return ev.clientY < r.top + r.height / 2 ? "before" : "after";
-          })();
-    applyDrop(dragged, groupKeyOf(s), s, pos as "before" | "after");
-    clearDrag();
+    return { kind: "none" as const };
   }
 
-  function overGroup(ev: DragEvent, group: string) {
-    if (!dragId) return;
-    const dragged = sessions.find((x) => x.id === dragId);
-    if (!dragged || !canDropInto(dragged, group)) return;
-    ev.preventDefault();
-    ev.dataTransfer.dropEffect = "move";
-    if (groupTarget !== group) setGroupTarget(group);
-    if (dropTarget) setDropTarget(null);
-  }
-
-  function dropOnGroup(ev: DragEvent, group: string) {
-    ev.preventDefault();
-    const dragged = dragId ? sessions.find((x) => x.id === dragId) : null;
-    if (dragged) {
-      applyDrop(dragged, group, undefined);
-      expandGroup(group);
-    }
-    clearDrag();
+  function startSessionPointerDrag(ev: ReactPointerEvent, s: Session) {
+    if (searching || ev.button !== 0) return;
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest("button, input, textarea, select, a")) return;
+    beginPointerDrag(ev, {
+      threshold: 5,
+      onStart: () => {
+        setDragId(s.id);
+        setDropTarget(null);
+        setGroupTarget(null);
+      },
+      onMove: (x, y) => {
+        const hit = sessionDropTargetAt(x, y, s);
+        if (hit.kind === "session") {
+          setDropTarget((prev) =>
+            prev && prev.id === hit.session.id && prev.pos === hit.pos
+              ? prev
+              : { id: hit.session.id, pos: hit.pos },
+          );
+          setGroupTarget(null);
+        } else if (hit.kind === "group") {
+          setGroupTarget((prev) => (prev === hit.group ? prev : hit.group));
+          setDropTarget(null);
+        } else {
+          setDropTarget(null);
+          setGroupTarget(null);
+        }
+      },
+      onEnd: (x, y, _event, cancelled) => {
+        if (!cancelled) {
+          const hit = sessionDropTargetAt(x, y, s);
+          if (hit.kind === "session") {
+            applyDrop(s, groupKeyOf(hit.session), hit.session, hit.pos);
+          } else if (hit.kind === "group") {
+            applyDrop(s, hit.group, undefined);
+            expandGroup(hit.group);
+          }
+        }
+        clearDrag();
+      },
+    });
   }
 
   return (
@@ -333,7 +344,17 @@ export function Sidebar({
       style={{ "--ui-scale": fontScale } as CSSProperties}
     >
       <div className="brand">
-        <BrandMark />
+        <span
+          className="brand-drag"
+          title="拖动调整连接列表位置"
+          aria-label="拖动调整连接列表位置"
+          onPointerDown={(ev) => onManagerDragStart?.(ev)}
+        >
+          <BrandMark />
+          <span className="brand-drag-grip" aria-hidden="true">
+            <IconGrip size={11} />
+          </span>
+        </span>
         <div className="brand-text">
           <div className="brand-title">AcShell</div>
           <div className="brand-sub">艾壳终端</div>
@@ -342,23 +363,15 @@ export function Sidebar({
           type="button"
           className="brand-collapse"
           onClick={onCollapse}
-          title={`收起侧边栏（${COLLAPSE_SHORTCUT}）`}
-          aria-label="收起侧边栏"
+          title={
+            managerMode === "pinned"
+              ? `收起并设为自动隐藏（${COLLAPSE_SHORTCUT}）`
+              : "收起连接列表"
+          }
+          aria-label="收起连接列表"
         >
           <IconChevron size={14} />
         </button>
-        {onShowFiles && showFilesSwitch && (
-          <button
-            type="button"
-            className="brand-action brand-switch"
-            onClick={onShowFiles}
-            disabled={!filesAvailable}
-            title={filesAvailable ? "切换到文件管理" : "当前标签不支持文件管理"}
-            aria-label="切换到文件管理"
-          >
-            <IconFolder size={14} />
-          </button>
-        )}
       </div>
 
       <div className="side-actions">
@@ -367,7 +380,7 @@ export function Sidebar({
         </button>
         <button
           className="btn side-more"
-          title="导入 / 导出会话"
+          title="导入 / 导出会话与配置"
           onClick={(ev) => {
             const r = ev.currentTarget.getBoundingClientRect();
             openContextMenu(
@@ -386,12 +399,26 @@ export function Sidebar({
                 },
                 { separator: true },
                 {
+                  label: "导入全部配置…",
+                  icon: <IconUpload size={13} />,
+                  onSelect: onImportConfig,
+                },
+                {
+                  label: "导出全部配置…",
+                  icon: <IconDownload size={13} />,
+                  onSelect: onExportConfig,
+                },
+                { separator: true },
+                {
                   label: "导入 ~/.ssh/config",
                   icon: <IconFolder size={13} />,
                   onSelect: onImport,
                 },
               ],
-              { title: "会话导入 / 导出", note: "密码与密钥不会写入导出文件" },
+              {
+                title: "导入 / 导出",
+                note: "全部配置包含连接、主题、偏好与快捷片段；不包含密码与密钥",
+              },
             );
           }}
         >
@@ -456,11 +483,7 @@ export function Sidebar({
                       ? `展开「${group}」`
                       : `收起「${group}」`
                 }
-                onDragOver={(e) => overGroup(e, group)}
-                onDragLeave={() => {
-                  if (groupTarget === group) setGroupTarget(null);
-                }}
-                onDrop={(e) => dropOnGroup(e, group)}
+                data-group={group}
               >
                 <span className={`group-chev ${collapsed ? "" : "open"}`} aria-hidden="true">
                   <IconChevron size={11} />
@@ -480,11 +503,8 @@ export function Sidebar({
                       className={`session-item ${s.id === activeSessionId ? "active" : ""} ${
                         dragId === s.id ? "dragging" : ""
                       } ${dropTarget?.id === s.id ? `drop-${dropTarget.pos}` : ""}`}
-                      draggable={!searching}
-                      onDragStart={(e) => startDrag(e, s)}
-                      onDragEnd={clearDrag}
-                      onDragOver={(e) => overSession(e, s)}
-                      onDrop={(e) => dropOnSession(e, s)}
+                      data-session-id={s.id}
+                      onPointerDown={(e) => startSessionPointerDrag(e, s)}
                       onClick={() => onOpen(s)}
                       onContextMenu={(ev) => {
                         const isLocal = s.kind === "local";

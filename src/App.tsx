@@ -13,6 +13,7 @@ import {
 } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { BrandMark, Sidebar } from "./components/Sidebar";
+import { AutoHideColumn, AutoHideDock } from "./components/AutoHideDock";
 import { TerminalPane } from "./components/TerminalPane";
 import { SftpPanel } from "./components/SftpPanel";
 import { LocalFilesPanel } from "./components/LocalFilesPanel";
@@ -40,13 +41,16 @@ import {
   IconChevron,
   IconClose,
   IconFolder,
+  IconGrip,
   IconPlus,
   IconScrollRow,
   IconShield,
+  IconSplit,
   IconTerminal,
   IconWrap,
 } from "./components/Icons";
 import { api, errText } from "./lib/api";
+import { beginPointerDrag } from "./lib/pointerDrag";
 import { initBus } from "./lib/bus";
 import { flavorOfSession } from "./lib/commands";
 import type {
@@ -60,18 +64,62 @@ import type {
 import { emptySession } from "./types";
 import { sessionSubtitle } from "./lib/format";
 import {
+  DEFAULT_MANAGER_LAYOUT,
   getTermFontScale,
+  getTermTimestamps,
   getUiFontScale,
   resetTermFontScale,
   resetUiFontScale,
   setTermFontScale,
+  setTermTimestamps,
   setUiFontScale,
   TERM_SCALE_STEP,
   UI_SCALE_STEP,
+  type ManagerId,
+  type ManagerLayout,
+  type ManagerMode,
+  type ManagerPlacement,
+  type ManagerSide,
   type UiFontRegion,
   type ZoomRegion,
 } from "./lib/prefs";
+import { getThemePalette, setThemePalette } from "./lib/theme";
+import {
+  getCommandFavorites,
+  getSnippets,
+  saveCommandFavorites,
+  saveSnippets,
+} from "./lib/snippets";
+import {
+  buildConfigBackup,
+  configImportSummary,
+  parseConfigBackup,
+  type ConfigBackupSettings,
+  type ParsedConfigBackup,
+} from "./lib/configBackup";
 import { tabDisplayNames } from "./lib/tabs";
+import {
+  computeSplitLayout,
+  insertSplitLeaf,
+  moveSplitLeaf,
+  pruneSplitTree,
+  removeSplitLeaf,
+  replaceSplitLeaf,
+  setSplitRatioAtPath,
+  splitBranch,
+  splitLeaf,
+  splitLeafIds,
+  splitRatioAtPath,
+  splitTreeContains,
+  SPLIT_GAP,
+  SPLIT_MIN_RATIO,
+  SPLIT_MAX_RATIO,
+  swapSplitLeaves,
+  type SplitDir,
+  type SplitNode,
+  type SplitSide,
+  type SplitZone,
+} from "./lib/splitLayout";
 
 // noVNC 体积较大，且只在打开 VNC 标签时才需要
 const VncPane = lazy(() =>
@@ -105,9 +153,31 @@ const LEGACY_DOCK_WIDTH_KEY = "acshell.leftDock.width";
 const DOCK_MIN_W = 280;
 const DOCK_MAX_W = 760;
 const DOCK_DEFAULT_W = 420;
+const SIDEBAR_SIDE_KEY = "acshell.sidebar.side";
+const SIDEBAR_MODE_KEY = "acshell.sidebar.mode";
 const FILE_SIDE_KEY = "acshell.filePanel.side";
-type FilePanelSide = "left" | "right";
+const FILE_MODE_KEY = "acshell.filePanel.mode";
+const AUTO_RAIL_W = 38;
 type DockResizeTarget = "sidebar" | "file";
+
+function loadManagerSide(key: string): ManagerSide {
+  try {
+    return localStorage.getItem(key) === "right" ? "right" : "left";
+  } catch {
+    return "left";
+  }
+}
+
+function loadManagerMode(key: string, legacyOpenKey?: string): ManagerMode {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === "auto" || raw === "pinned") return raw;
+    if (legacyOpenKey && localStorage.getItem(legacyOpenKey) === "0") return "auto";
+  } catch {
+    // 忽略禁用本地存储的情况
+  }
+  return "pinned";
+}
 
 function loadDockWidth(key: string): number {
   try {
@@ -120,6 +190,10 @@ function loadDockWidth(key: string): number {
     // 忽略禁用本地存储的情况
   }
   return DOCK_DEFAULT_W;
+}
+
+function clampDockWidth(width: number): number {
+  return Math.min(DOCK_MAX_W, Math.max(DOCK_MIN_W, Math.round(width)));
 }
 
 /** 把剪贴板文本插到输入框 / 可编辑区域的光标处，并触发 React 的 onChange。 */
@@ -203,6 +277,11 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showCommands, setShowCommands] = useState(false);
   const [showForwards, setShowForwards] = useState(false);
+  const [pendingConfigImport, setPendingConfigImport] = useState<{
+    plan: ParsedConfigBackup;
+    fileName: string;
+  } | null>(null);
+  const [configImportBusy, setConfigImportBusy] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [tabLayout, setTabLayout] = useState<TabLayout>(() => {
     try {
@@ -212,22 +291,24 @@ export default function App() {
     }
   });
   const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(() => {
-    try {
-      return localStorage.getItem(SIDEBAR_OPEN_KEY) !== "0";
-    } catch {
-      return true;
-    }
-  });
+  const [sidebarSide, setSidebarSide] = useState<ManagerSide>(() =>
+    loadManagerSide(SIDEBAR_SIDE_KEY),
+  );
+  const [sidebarMode, setSidebarMode] = useState<ManagerMode>(() =>
+    loadManagerMode(SIDEBAR_MODE_KEY, SIDEBAR_OPEN_KEY),
+  );
   const [sidebarWidth, setSidebarWidth] = useState(() => loadDockWidth(SIDEBAR_WIDTH_KEY));
   const [fileWidth, setFileWidth] = useState(() => loadDockWidth(FILE_WIDTH_KEY));
   const [dockResizing, setDockResizing] = useState<DockResizeTarget | null>(null);
-  const [filePanelSide, setFilePanelSide] = useState<FilePanelSide>(() => {
-    try {
-      return localStorage.getItem(FILE_SIDE_KEY) === "right" ? "right" : "left";
-    } catch {
-      return "left";
-    }
+  const [filePanelSide, setFilePanelSide] = useState<ManagerSide>(() =>
+    loadManagerSide(FILE_SIDE_KEY),
+  );
+  const [filePanelMode, setFilePanelMode] = useState<ManagerMode>(() =>
+    loadManagerMode(FILE_MODE_KEY),
+  );
+  const [autoOpen, setAutoOpen] = useState<Record<ManagerId, boolean>>({
+    sessions: false,
+    files: false,
   });
   const [uiScales, setUiScales] = useState(() => ({
     sidebar: getUiFontScale("sidebar"),
@@ -238,6 +319,22 @@ export default function App() {
     right: false,
     overflow: false,
   });
+  /** 分屏布局树：支持左右 / 上下嵌套分屏，最多 4 个连接窗口；为空时使用单窗口模式 */
+  const [splitTree, setSplitTree] = useState<SplitNode | null>(null);
+  const [workspaceSize, setWorkspaceSize] = useState({ w: 0, h: 0 });
+  const [dragTabId, setDragTabId] = useState<string | null>(null);
+  const [tabDropHint, setTabDropHint] = useState<{
+    targetId: string;
+    zone: SplitZone;
+  } | null>(null);
+  const [tabReorderHint, setTabReorderHint] = useState<{
+    id: string;
+    after: boolean;
+  } | null>(null);
+  const [draggingManager, setDraggingManager] = useState<ManagerId | null>(null);
+  const [managerDropZone, setManagerDropZone] = useState<
+    "left" | "right" | null
+  >(null);
 
   const tabsRef = useRef<Tab[]>([]);
   tabsRef.current = tabs;
@@ -245,10 +342,38 @@ export default function App() {
   activeRef.current = activeId;
   const sessionsRef = useRef<Session[]>([]);
   sessionsRef.current = sessions;
+  const splitRef = useRef<HTMLDivElement>(null);
+  const splitTreeRef = useRef<SplitNode | null>(null);
+  splitTreeRef.current = splitTree;
+  const dragTabRef = useRef<string | null>(null);
   const tabbarRef = useRef<HTMLDivElement>(null);
   const tabElsRef = useRef(new Map<string, HTMLDivElement>());
   const pointerRef = useRef({ x: -1, y: -1 });
   const tabNames = useMemo(() => tabDisplayNames(tabs), [tabs]);
+  const validTabIds = useMemo(() => new Set(tabs.map((t) => t.id)), [tabs]);
+  const splitLiveTree = useMemo(() => {
+    if (!splitTree) return null;
+    const pruned = pruneSplitTree(splitTree, validTabIds);
+    return pruned && splitLeafIds(pruned).length > 1 ? pruned : null;
+  }, [splitTree, validTabIds]);
+  const splitLiveIds = useMemo(() => splitLeafIds(splitLiveTree), [splitLiveTree]);
+  const splitActive = splitLiveIds.length > 1;
+  const splitLayout = useMemo(
+    () =>
+      splitLiveTree && workspaceSize.w > 0 && workspaceSize.h > 0
+        ? computeSplitLayout(splitLiveTree, workspaceSize.w, workspaceSize.h, SPLIT_GAP)
+        : null,
+    [splitLiveTree, workspaceSize],
+  );
+
+  /** 读取当前有效分屏树（自动剔除已关闭窗口） */
+  const currentSplitTree = useCallback((): SplitNode | null => {
+    const tree = splitTreeRef.current;
+    if (!tree) return null;
+    const valid = new Set(tabsRef.current.map((t) => t.id));
+    const pruned = pruneSplitTree(tree, valid);
+    return pruned && splitLeafIds(pruned).length > 1 ? pruned : null;
+  }, []);
 
   const changeUiScale = useCallback((region: UiFontRegion, next: number) => {
     setUiScales((prev) => (prev[region] === next ? prev : { ...prev, [region]: next }));
@@ -260,6 +385,47 @@ export default function App() {
     window.setTimeout(() => {
       setToasts((t) => t.filter((x) => x.id !== id));
     }, 4600);
+  }, []);
+
+  const autoDocksShareSideRef = useRef(false);
+  const managerLayoutRef = useRef({
+    sidebarSide,
+    sidebarMode,
+    filePanelSide,
+    filePanelMode,
+    filesActive: false,
+  });
+  const setManagerAutoOpen = useCallback((id: ManagerId, open: boolean) => {
+    if (open) {
+      const layout = managerLayoutRef.current;
+      const other: ManagerId = id === "sessions" ? "files" : "sessions";
+      const idSide = id === "sessions" ? layout.sidebarSide : layout.filePanelSide;
+      const idMode = id === "sessions" ? layout.sidebarMode : layout.filePanelMode;
+      const otherSide = other === "sessions" ? layout.sidebarSide : layout.filePanelSide;
+      const otherMode = other === "sessions" ? layout.sidebarMode : layout.filePanelMode;
+      const otherActive = other === "files" ? layout.filesActive : true;
+      let collapsePinnedOther = false;
+      // 同一侧已有固定显示的管理器时，先把它收为自动隐藏窄轨，避免同侧同时展开两个面板
+      if (idMode === "auto" && otherActive && otherSide === idSide && otherMode === "pinned") {
+        if (other === "sessions") setSidebarMode("auto");
+        else setFilePanelMode("auto");
+        collapsePinnedOther = true;
+      }
+      const willShareSide =
+        idMode === "auto" &&
+        otherActive &&
+        otherSide === idSide &&
+        (otherMode === "auto" || collapsePinnedOther);
+      setAutoOpen((prev) => {
+        // 同一侧的两个自动隐藏管理器共用窄轨时互斥；不同侧可同时展开
+        if (!willShareSide && !autoDocksShareSideRef.current) {
+          return prev[id] ? prev : { ...prev, [id]: true };
+        }
+        return { sessions: false, files: false, [id]: true } as Record<ManagerId, boolean>;
+      });
+      return;
+    }
+    setAutoOpen((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
   }, []);
 
   useEffect(() => {
@@ -279,11 +445,16 @@ export default function App() {
     const idx = prev.findIndex((t) => t.id === id);
     const next = prev.filter((t) => t.id !== id);
     setTabs(next);
+    const visibleRemaining = splitLeafIds(currentSplitTree()).filter(
+      (x) => x !== id && next.some((t) => t.id === x),
+    );
     if (activeRef.current === id) {
-      const fallback = next[Math.min(idx, next.length - 1)];
+      const fallback = visibleRemaining.length
+        ? next.find((t) => t.id === visibleRemaining[0])
+        : next[Math.min(idx, next.length - 1)];
       setActiveId(fallback ? fallback.id : null);
     }
-  }, []);
+  }, [currentSplitTree]);
 
   const closeOtherTabs = useCallback((keepId: string) => {
     setTabs((prev) => prev.filter((t) => t.id === keepId));
@@ -306,27 +477,361 @@ export default function App() {
     setActiveId(null);
   }, []);
 
-  const selectTab = useCallback((id: string) => {
-    setActiveId(id);
-    setTabSwitcherOpen(false);
+  /** 聚焦窗口；分屏时若该窗口不在分屏内则替换当前聚焦的分屏窗格 */
+  const focusTabInLayout = useCallback(
+    (id: string) => {
+      setActiveId(id);
+      setTabSwitcherOpen(false);
+      const tree = currentSplitTree();
+      if (!tree || splitTreeContains(tree, id)) return;
+      const focus = activeRef.current;
+      if (!focus || !splitTreeContains(tree, focus)) return;
+      const next = replaceSplitLeaf(tree, focus, id);
+      if (next) setSplitTree(next);
+    },
+    [currentSplitTree],
+  );
+
+  const selectTab = focusTabInLayout;
+
+  const clearTabDrag = useCallback(() => {
+    dragTabRef.current = null;
+    setDragTabId(null);
+    setTabDropHint(null);
+    setTabReorderHint(null);
   }, []);
 
-  const cycleTab = useCallback((dir: 1 | -1) => {
-    const list = tabsRef.current;
-    if (list.length < 2) return;
-    const idx = list.findIndex((t) => t.id === activeRef.current);
-    const next =
-      idx < 0 ? (dir > 0 ? 0 : list.length - 1) : (idx + dir + list.length) % list.length;
-    setActiveId(list[next].id);
-    setTabSwitcherOpen(false);
+  const exitSplit = useCallback(() => {
+    const tree = currentSplitTree();
+    const leaves = splitLeafIds(tree);
+    const active = activeRef.current;
+    const keep = active && leaves.includes(active) ? active : leaves[0] ?? active ?? null;
+    setSplitTree(null);
+    if (keep) setActiveId(keep);
+  }, [currentSplitTree]);
+
+  /** 将 dragId 放到 targetId 的上 / 下 / 左 / 右侧形成分屏，或移动已有分屏窗口 */
+  const enterSplit = useCallback(
+    (dragId: string, targetId: string, zone: SplitSide) => {
+      const all = tabsRef.current;
+      if (!all.some((t) => t.id === dragId) || !all.some((t) => t.id === targetId)) return;
+      if (dragId === targetId) {
+        setActiveId(dragId);
+        return;
+      }
+      const current = currentSplitTree();
+      const dragInSplit = current ? splitTreeContains(current, dragId) : false;
+      const leaves = splitLeafIds(current);
+      if (!dragInSplit) {
+        if (leaves.length >= 4) {
+          toast("最多同时显示 4 个连接窗口", "info");
+          return;
+        }
+        const base =
+          current && splitTreeContains(current, targetId) ? current : splitLeaf(targetId);
+        const next = insertSplitLeaf(base, targetId, dragId, zone, 0.5);
+        if (!next) return;
+        setSplitTree(next);
+      } else {
+        if (!current || !splitTreeContains(current, targetId)) return;
+        const next = moveSplitLeaf(current, dragId, targetId, zone);
+        if (!next) {
+          setActiveId(dragId);
+          return;
+        }
+        setSplitTree(next);
+      }
+      setActiveId(dragId);
+    },
+    [currentSplitTree, toast],
+  );
+
+  const applyTabDrop = useCallback(
+    (dragId: string, targetId: string, zone: SplitZone) => {
+      if (!tabsRef.current.some((t) => t.id === dragId)) return;
+      if (zone === "center") {
+        const tree = currentSplitTree();
+        if (!tree) {
+          setActiveId(dragId);
+          return;
+        }
+        const dragInSplit = splitTreeContains(tree, dragId);
+        const targetInSplit = splitTreeContains(tree, targetId);
+        if (dragInSplit && targetInSplit && dragId !== targetId) {
+          setSplitTree(swapSplitLeaves(tree, dragId, targetId));
+        } else if (!dragInSplit && targetInSplit) {
+          const next = replaceSplitLeaf(tree, targetId, dragId);
+          if (next) setSplitTree(next);
+        }
+        setActiveId(dragId);
+        return;
+      }
+      enterSplit(dragId, targetId, zone);
+    },
+    [currentSplitTree, enterSplit],
+  );
+
+  const removePane = useCallback(
+    (id: string) => {
+      const tree = currentSplitTree();
+      if (!tree) return;
+      const next = removeSplitLeaf(tree, id);
+      const leaves = splitLeafIds(next);
+      if (!next || leaves.length < 2) {
+        setSplitTree(null);
+        setActiveId(leaves[0] ?? activeRef.current ?? null);
+        return;
+      }
+      setSplitTree(next);
+      if (activeRef.current === id) setActiveId(leaves[0]);
+    },
+    [currentSplitTree],
+  );
+
+  const splitTabBeside = useCallback(
+    (tabId: string, side: SplitSide = "right") => {
+      const all = tabsRef.current;
+      const active = activeRef.current;
+      if (all.length < 2) {
+        toast("至少打开两个连接窗口才能分屏", "info");
+        return;
+      }
+      if (!active || tabId === active) {
+        const idx = all.findIndex((t) => t.id === tabId);
+        const other = idx >= 0 ? all[idx + 1] ?? all[idx - 1] ?? all[0] : all[0];
+        if (!other || other.id === tabId) return;
+        enterSplit(other.id, tabId, side);
+        return;
+      }
+      enterSplit(tabId, active, side);
+    },
+    [enterSplit, toast],
+  );
+
+  const toggleSplit = useCallback(() => {
+    if (currentSplitTree()) {
+      exitSplit();
+      return;
+    }
+    const all = tabsRef.current;
+    if (all.length < 2) {
+      toast("至少打开两个连接窗口才能分屏", "info");
+      return;
+    }
+    const active = activeRef.current ?? all[0].id;
+    const idx = all.findIndex((t) => t.id === active);
+    const other = all[idx + 1] ?? all[idx - 1] ?? all[0];
+    if (!other || other.id === active) return;
+    setSplitTree(splitBranch("row", splitLeaf(active), splitLeaf(other.id), 0.5));
+    setActiveId(active);
+  }, [currentSplitTree, exitSplit, toast]);
+
+  const reorderTab = useCallback(
+    (dragId: string, targetId: string, after: boolean) => {
+      setTabs((prev) => {
+        const from = prev.findIndex((t) => t.id === dragId);
+        const to = prev.findIndex((t) => t.id === targetId);
+        if (from < 0 || to < 0 || from === to) return prev;
+        const next = [...prev];
+        const [moved] = next.splice(from, 1);
+        let insertAt = to + (after ? 1 : 0);
+        if (from < insertAt) insertAt -= 1;
+        next.splice(insertAt, 0, moved);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const findTabDropTarget = useCallback(
+    (
+      x: number,
+      y: number,
+      dragId: string,
+    ):
+      | { kind: "tab"; targetId: string; after: boolean }
+      | { kind: "pane"; targetId: string; zone: SplitZone }
+      | { kind: "none" } => {
+      const el = document.elementFromPoint(x, y) as HTMLElement | null;
+      const tabEl = el?.closest?.(".tabbar .tab") as HTMLElement | null;
+      if (tabEl) {
+        const targetId = tabEl.dataset.tabId;
+        if (!targetId || targetId === dragId) return { kind: "none" };
+        const rect = tabEl.getBoundingClientRect();
+        return {
+          kind: "tab",
+          targetId,
+          after: x > rect.left + rect.width / 2,
+        };
+      }
+      const paneEl = el?.closest?.(".workspace .tab-pane") as HTMLElement | null;
+      if (paneEl) {
+        const targetId = paneEl.dataset.tabId;
+        if (!targetId || targetId === dragId) return { kind: "none" };
+        const rect = paneEl.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return { kind: "none" };
+        const nx = (x - rect.left) / rect.width;
+        const ny = (y - rect.top) / rect.height;
+        const allEdges: Array<{ zone: SplitSide; edgeRatio: number; pixels: number }> = [
+          { zone: "left", edgeRatio: nx, pixels: x - rect.left },
+          { zone: "right", edgeRatio: 1 - nx, pixels: rect.right - x },
+          { zone: "top", edgeRatio: ny, pixels: y - rect.top },
+          { zone: "bottom", edgeRatio: 1 - ny, pixels: rect.bottom - y },
+        ];
+        const candidates = allEdges.filter((c) => c.edgeRatio <= 0.28);
+        candidates.sort((a, b) => a.pixels - b.pixels);
+        const zone: SplitZone = candidates[0]?.zone ?? "center";
+        return { kind: "pane", targetId, zone };
+      }
+      return { kind: "none" };
+    },
+    [],
+  );
+
+  const updateTabDragHints = useCallback(
+    (dragId: string, x: number, y: number) => {
+      const target = findTabDropTarget(x, y, dragId);
+      if (target.kind === "tab") {
+        setTabReorderHint((prev) =>
+          prev && prev.id === target.targetId && prev.after === target.after
+            ? prev
+            : { id: target.targetId, after: target.after },
+        );
+        setTabDropHint(null);
+      } else if (target.kind === "pane") {
+        setTabDropHint((prev) =>
+          prev && prev.targetId === target.targetId && prev.zone === target.zone
+            ? prev
+            : { targetId: target.targetId, zone: target.zone },
+        );
+        setTabReorderHint(null);
+      } else {
+        setTabDropHint(null);
+        setTabReorderHint(null);
+      }
+    },
+    [findTabDropTarget],
+  );
+
+  const finishTabDrag = useCallback(
+    (dragId: string, x: number, y: number) => {
+      const target = findTabDropTarget(x, y, dragId);
+      if (target.kind === "tab") {
+        reorderTab(dragId, target.targetId, target.after);
+      } else if (target.kind === "pane") {
+        applyTabDrop(dragId, target.targetId, target.zone);
+      }
+    },
+    [applyTabDrop, findTabDropTarget, reorderTab],
+  );
+
+  const startTabPointerDrag = useCallback(
+    (ev: ReactPointerEvent, id: string) => {
+      if (ev.button !== 0) return;
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest("button, input, textarea, select, a")) return;
+      beginPointerDrag(ev, {
+        threshold: 5,
+        onStart: () => {
+          dragTabRef.current = id;
+          setDragTabId(id);
+          setTabDropHint(null);
+          setTabReorderHint(null);
+        },
+        onMove: (x, y) => updateTabDragHints(id, x, y),
+        onEnd: (x, y, _event, cancelled) => {
+          if (!cancelled) finishTabDrag(id, x, y);
+          clearTabDrag();
+        },
+      });
+    },
+    [clearTabDrag, finishTabDrag, updateTabDragHints],
+  );
+
+  const startSplitResize = useCallback(
+    (path: number[], dir: SplitDir, ev: ReactPointerEvent<HTMLDivElement>) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const container = splitRef.current;
+      const tree = currentSplitTree();
+      if (!container || !tree) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const layout = computeSplitLayout(tree, rect.width, rect.height, SPLIT_GAP);
+      const divider = layout.dividers.find(
+        (d) => d.path.length === path.length && d.path.every((v, i) => v === path[i]),
+      );
+      if (!divider) return;
+      const node = divider.nodeRect;
+      const inner = dir === "row" ? node.w - SPLIT_GAP : node.h - SPLIT_GAP;
+      if (inner <= 0) return;
+      const minRatio = Math.min(0.45, Math.max(SPLIT_MIN_RATIO, 48 / inner));
+      const startRatio = divider.ratio;
+      const startCoord = dir === "row" ? ev.clientX : ev.clientY;
+      const bodyClass = dir === "row" ? "col-resizing" : "row-resizing";
+      document.body.classList.add(bodyClass);
+      const onMove = (e: PointerEvent) => {
+        const delta = (dir === "row" ? e.clientX : e.clientY) - startCoord;
+        const next = Math.min(1 - minRatio, Math.max(minRatio, startRatio + delta / inner));
+        setSplitTree((prev) => (prev ? setSplitRatioAtPath(prev, path, next) : prev));
+      };
+      const finish = () => {
+        document.body.classList.remove(bodyClass);
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", finish);
+        window.removeEventListener("pointercancel", finish);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", finish);
+      window.addEventListener("pointercancel", finish);
+    },
+    [currentSplitTree],
+  );
+
+  const resetSplitRatio = useCallback((path: number[]) => {
+    setSplitTree((prev) => (prev ? setSplitRatioAtPath(prev, path, 0.5) : prev));
   }, []);
 
-  const selectTabByIndex = useCallback((index: number) => {
-    const tab = tabsRef.current[index];
-    if (!tab) return;
-    setActiveId(tab.id);
-    setTabSwitcherOpen(false);
-  }, []);
+  const nudgeSplitRatio = useCallback(
+    (path: number[], dir: SplitDir, ev: ReactKeyboardEvent<HTMLDivElement>) => {
+      const decKey = dir === "row" ? "ArrowLeft" : "ArrowUp";
+      const incKey = dir === "row" ? "ArrowRight" : "ArrowDown";
+      if (ev.key !== decKey && ev.key !== incKey) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const step = ev.shiftKey ? 0.1 : ev.altKey ? 0.01 : 0.05;
+      const delta = ev.key === incKey ? step : -step;
+      setSplitTree((prev) => {
+        if (!prev) return prev;
+        const currentRatio = splitRatioAtPath(prev, path);
+        if (currentRatio == null) return prev;
+        return setSplitRatioAtPath(prev, path, currentRatio + delta);
+      });
+    },
+    [],
+  );
+
+  const cycleTab = useCallback(
+    (dir: 1 | -1) => {
+      const list = tabsRef.current;
+      if (list.length < 2) return;
+      const idx = list.findIndex((t) => t.id === activeRef.current);
+      const next =
+        idx < 0 ? (dir > 0 ? 0 : list.length - 1) : (idx + dir + list.length) % list.length;
+      focusTabInLayout(list[next].id);
+    },
+    [focusTabInLayout],
+  );
+
+  const selectTabByIndex = useCallback(
+    (index: number) => {
+      const tab = tabsRef.current[index];
+      if (!tab) return;
+      focusTabInLayout(tab.id);
+    },
+    [focusTabInLayout],
+  );
 
   const scrollTabs = useCallback((dir: 1 | -1) => {
     const el = tabbarRef.current;
@@ -361,11 +866,20 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(SIDEBAR_OPEN_KEY, sidebarOpen ? "1" : "0");
+      localStorage.setItem(SIDEBAR_MODE_KEY, sidebarMode);
+      localStorage.setItem(SIDEBAR_OPEN_KEY, sidebarMode === "pinned" ? "1" : "0");
     } catch {
       // 忽略禁用本地存储的情况
     }
-  }, [sidebarOpen]);
+  }, [sidebarMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_SIDE_KEY, sidebarSide);
+    } catch {
+      // 忽略禁用本地存储的情况
+    }
+  }, [sidebarSide]);
 
   useEffect(() => {
     try {
@@ -390,6 +904,14 @@ export default function App() {
       // 忽略禁用本地存储的情况
     }
   }, [filePanelSide]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(FILE_MODE_KEY, filePanelMode);
+    } catch {
+      // 忽略禁用本地存储的情况
+    }
+  }, [filePanelMode]);
 
   useLayoutEffect(() => {
     syncTabScroll();
@@ -419,6 +941,46 @@ export default function App() {
     if (tabs.length === 0 && tabSwitcherOpen) setTabSwitcherOpen(false);
   }, [tabs.length, tabSwitcherOpen]);
 
+  // 分屏使用绝对坐标布局，需要跟随工作区尺寸实时重算，保证拖动分隔线时双向自适应
+  useLayoutEffect(() => {
+    const el = splitRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setWorkspaceSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, []);
+
+  // 关闭窗口后同步清理分屏引用；不足两个窗口时退回单窗口
+  useEffect(() => {
+    setSplitTree((prev) => {
+      if (!prev) return prev;
+      const pruned = pruneSplitTree(prev, new Set(tabs.map((t) => t.id)));
+      if (!pruned || splitLeafIds(pruned).length < 2) return null;
+      return pruned === prev ? prev : pruned;
+    });
+  }, [tabs]);
+
+  useEffect(() => {
+    if (splitLiveIds.length > 1 && (!activeId || !splitLiveIds.includes(activeId))) {
+      setActiveId(splitLiveIds[0]);
+    }
+  }, [splitLiveIds, activeId]);
+
+  useEffect(() => {
+    document.body.classList.toggle("manager-dragging", draggingManager !== null);
+    return () => document.body.classList.remove("manager-dragging");
+  }, [draggingManager]);
+
   const openEditor = useCallback((target: Session | "new") => {
     setShowForwards(false);
     setShowKnownHosts(false);
@@ -443,7 +1005,7 @@ export default function App() {
         (t) => t.sessionId === s.id && t.status === "connecting",
       );
       if (dup) {
-        setActiveId(dup.id);
+        focusTabInLayout(dup.id);
         return;
       }
       const id = crypto.randomUUID();
@@ -460,9 +1022,22 @@ export default function App() {
         attempt: 0,
       };
       setTabs((prev) => [...prev, tab]);
+      const tree = currentSplitTree();
+      if (tree) {
+        const leaves = splitLeafIds(tree);
+        const active = activeRef.current;
+        const anchor = active && splitTreeContains(tree, active) ? active : leaves[0];
+        if (leaves.length >= 4) {
+          const next = replaceSplitLeaf(tree, anchor, id);
+          if (next) setSplitTree(next);
+        } else {
+          const next = insertSplitLeaf(tree, anchor, id, "right", 0.5);
+          if (next) setSplitTree(next);
+        }
+      }
       setActiveId(id);
     },
-    [toast],
+    [currentSplitTree, focusTabInLayout, toast],
   );
 
   const openSession = useCallback(
@@ -721,6 +1296,146 @@ export default function App() {
     }
   }
 
+  async function exportConfigBackup() {
+    try {
+      const target = await saveDialog({
+        defaultPath: `acshell-config-${new Date().toISOString().slice(0, 10)}.json`,
+        title: "导出全部配置",
+        filters: [{ name: "AcShell 配置", extensions: ["json"] }],
+      });
+      if (!target) return;
+      const payload = buildConfigBackup(sessionsRef.current, {
+        theme: getThemePalette(),
+        termFontScale: getTermFontScale(),
+        termTimestamps: getTermTimestamps(),
+        uiFontScale: {
+          sidebar: getUiFontScale("sidebar"),
+          files: getUiFontScale("files"),
+        },
+        tabLayout,
+        filePanelSide,
+        filePanelMode,
+        sidebarOpen: sidebarMode === "pinned",
+        sidebarSide,
+        sidebarMode,
+        sidebarWidth,
+        fileWidth,
+        snippets: getSnippets(),
+        commandFavorites: getCommandFavorites(),
+      });
+      await api.exportConfig(target, JSON.stringify(payload, null, 2));
+      toast(
+        `已导出配置：${payload.sessions.length} 个连接，含主题、界面设置与快捷片段（不含密码）`,
+        "ok",
+      );
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  }
+
+  async function importConfigBackup() {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        title: "导入配置 / 会话",
+        filters: [{ name: "AcShell 配置或会话 JSON", extensions: ["json"] }],
+      });
+      if (!picked || Array.isArray(picked)) return;
+      const raw = await api.importConfig(picked);
+      const plan = parseConfigBackup(raw);
+      const summary = configImportSummary(plan);
+      if (!summary.hasSettings && summary.sessions === 0) {
+        throw new Error("配置文件中没有可导入的连接或设置");
+      }
+      const fileName = picked.split(/[\\/]/).pop() || picked;
+      setPendingConfigImport({ plan, fileName });
+    } catch (e) {
+      toast(`读取配置失败：${errText(e)}`, "error");
+    }
+  }
+
+  async function applyConfigImport(plan: ParsedConfigBackup) {
+    try {
+      let mergeRes: Awaited<ReturnType<typeof api.importSessionsList>> | null = null;
+      if (plan.sessions.length > 0) {
+        mergeRes = await api.importSessionsList(plan.sessions);
+        setSessions(mergeRes.sessions);
+      }
+
+      const settings: ConfigBackupSettings = plan.settings;
+      const applied: string[] = [];
+
+      if (settings.theme) {
+        setThemePalette(settings.theme);
+        applied.push("主题");
+      }
+
+      if (settings.prefs) {
+        const prefs = settings.prefs;
+        if (typeof prefs.termFontScale === "number") {
+          setTermFontScale(prefs.termFontScale);
+        }
+        if (typeof prefs.termTimestamps === "boolean") {
+          setTermTimestamps(prefs.termTimestamps);
+        }
+        if (prefs.uiFontScale) {
+          const sidebar =
+            typeof prefs.uiFontScale.sidebar === "number"
+              ? setUiFontScale("sidebar", prefs.uiFontScale.sidebar)
+              : getUiFontScale("sidebar");
+          const files =
+            typeof prefs.uiFontScale.files === "number"
+              ? setUiFontScale("files", prefs.uiFontScale.files)
+              : getUiFontScale("files");
+          setUiScales({ sidebar, files });
+        }
+        applied.push("界面与终端设置");
+      }
+
+      if (settings.layout) {
+        const layout = settings.layout;
+        if (layout.tabLayout) setTabLayout(layout.tabLayout);
+        if (layout.filePanelSide) setFilePanelSide(layout.filePanelSide);
+        if (layout.filePanelMode) setFilePanelMode(layout.filePanelMode);
+        if (layout.sidebarSide) setSidebarSide(layout.sidebarSide);
+        if (layout.sidebarMode) setSidebarMode(layout.sidebarMode);
+        else if (typeof layout.sidebarOpen === "boolean") {
+          setSidebarMode(layout.sidebarOpen ? "pinned" : "auto");
+        }
+        if (typeof layout.sidebarWidth === "number") {
+          setSidebarWidth(clampDockWidth(layout.sidebarWidth));
+        }
+        if (typeof layout.fileWidth === "number") {
+          setFileWidth(clampDockWidth(layout.fileWidth));
+        }
+        setAutoOpen({ sessions: false, files: false });
+        applied.push("布局");
+      }
+
+      if (settings.snippets) {
+        saveSnippets(settings.snippets);
+        applied.push("快捷片段");
+      }
+
+      if (settings.commandFavorites) {
+        saveCommandFavorites(settings.commandFavorites);
+        applied.push("命令收藏");
+      }
+
+      const parts: string[] = [];
+      if (mergeRes) {
+        const skipped = mergeRes.skipped ? `，跳过 ${mergeRes.skipped} 个已有连接` : "";
+        parts.push(`新增 ${mergeRes.imported} 个连接${skipped}`);
+      }
+      if (applied.length > 0) parts.push(`已应用 ${applied.join("、")}`);
+      const ok =
+        (mergeRes?.imported ?? 0) > 0 || applied.length > 0 || plan.legacySessions;
+      toast(`配置导入完成：${parts.join("；") || "没有变化"}`, ok ? "ok" : "info");
+    } catch (e) {
+      toast(`导入配置失败：${errText(e)}`, "error");
+    }
+  }
+
   async function importSessionsJson() {
     try {
       const picked = await openDialog({
@@ -966,7 +1681,12 @@ export default function App() {
         if (activeRef.current) closeTab(activeRef.current);
       } else if (k === "b") {
         consume();
-        setSidebarOpen((open) => !open);
+        if (sidebarMode === "pinned") {
+          setSidebarMode("auto");
+          setManagerAutoOpen("sessions", false);
+        } else {
+          setManagerAutoOpen("sessions", !autoOpen.sessions);
+        }
       } else if (k === "o" && e.shiftKey) {
         consume();
         if (tabsRef.current.length > 0) setTabSwitcherOpen((open) => !open);
@@ -974,7 +1694,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [closeTab, cycleTab, openEditor, selectTabByIndex]);
+  }, [autoOpen.sessions, closeTab, cycleTab, openEditor, selectTabByIndex, setManagerAutoOpen, sidebarMode]);
 
   // 全局接管右键：屏蔽 WebView 自带的「另存为 / 重新加载 / 检查」，
   // 各组件会用更实用的专属菜单并调用 preventDefault，这里只兜底输入框与普通文本。
@@ -997,41 +1717,139 @@ export default function App() {
     activeSession && (activeSession.kind === "ssh" || activeSession.kind === "local"),
   );
   const filesActive = Boolean(activeTab?.showSftp && canShowFiles);
-  const filesOnLeft = filesActive && filePanelSide === "left";
+  /** 文件管理实际可见：自动隐藏模式下还需浮层处于展开状态 */
+  const filesVisible =
+    filesActive && (filePanelMode === "pinned" || autoOpen.files);
+  const tabFilesVisible = (t: Tab) =>
+    Boolean(
+      t.showSftp &&
+        (filePanelMode === "pinned" || (autoOpen.files && t.id === activeId)),
+    );
+  /** 两个管理器都自动隐藏且在同一侧时，合并为同一列窄轨（浮层互斥展开） */
+  const autoDocksShareSide =
+    sidebarMode === "auto" && filePanelMode === "auto" && filesActive && sidebarSide === filePanelSide;
+  autoDocksShareSideRef.current = autoDocksShareSide;
+  managerLayoutRef.current = {
+    sidebarSide,
+    sidebarMode,
+    filePanelSide,
+    filePanelMode,
+    filesActive,
+  };
+  const managerLayout: ManagerLayout = {
+    sessions: { side: sidebarSide, mode: sidebarMode },
+    files: { side: filePanelSide, mode: filePanelMode },
+  };
 
-  function showFilesPanel() {
-    if (!activeTab || !canShowFiles) return;
-    if (filePanelSide === "left") setFileWidth(sidebarWidth);
-    if (!activeTab.showSftp) patchTab(activeTab.id, { showSftp: true });
+  useEffect(() => {
+    if (!filesActive) setManagerAutoOpen("files", false);
+  }, [filesActive, setManagerAutoOpen]);
+
+  // 布局变化后兜底：同一侧不保留两个展开的自动隐藏浮层
+  useEffect(() => {
+    setAutoOpen((prev) => {
+      let next = prev;
+      if (autoDocksShareSide && next.sessions && next.files) {
+        next = { sessions: false, files: false };
+      }
+      if (
+        next.sessions &&
+        sidebarMode === "auto" &&
+        filePanelMode === "pinned" &&
+        filesActive &&
+        sidebarSide === filePanelSide
+      ) {
+        next = { ...next, sessions: false };
+      }
+      if (
+        next.files &&
+        filePanelMode === "auto" &&
+        sidebarMode === "pinned" &&
+        filesActive &&
+        sidebarSide === filePanelSide
+      ) {
+        next = { ...next, files: false };
+      }
+      return next;
+    });
+  }, [autoDocksShareSide, filesActive, filePanelMode, filePanelSide, sidebarMode, sidebarSide]);
+
+  function resetManagerLayout() {
+    setSidebarSide(DEFAULT_MANAGER_LAYOUT.sessions.side);
+    setSidebarMode(DEFAULT_MANAGER_LAYOUT.sessions.mode);
+    setFilePanelSide(DEFAULT_MANAGER_LAYOUT.files.side);
+    setFilePanelMode(DEFAULT_MANAGER_LAYOUT.files.mode);
+    setAutoOpen({ sessions: false, files: false });
   }
 
-  function showConnectionsList() {
-    if (filePanelSide === "left") setSidebarWidth(fileWidth);
-    setSidebarOpen(true);
-    if (activeTab?.showSftp) patchTab(activeTab.id, { showSftp: false });
+  function updateManagerPlacement(
+    id: ManagerId,
+    patch: Partial<ManagerPlacement>,
+  ) {
+    if (patch.side) setManagerSide(id, patch.side);
+    if (patch.mode) setManagerMode(id, patch.mode);
+  }
+
+  function setManagerSide(id: ManagerId, side: ManagerSide) {
+    if (id === "sessions") setSidebarSide(side);
+    else setFilePanelSide(side);
+    setManagerAutoOpen(id, false);
+  }
+
+  function setManagerMode(id: ManagerId, mode: ManagerMode) {
+    if (id === "sessions") setSidebarMode(mode);
+    else setFilePanelMode(mode);
+    setManagerAutoOpen(id, false);
+  }
+
+  function toggleTabFiles(id: string) {
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab) return;
+    if (filePanelMode === "auto") {
+      // 自动隐藏模式下按“浮层是否实际展开”切换：连接列表展开时点击文件按钮应切回文件管理
+      const visible = Boolean(tab.showSftp && autoOpen.files && id === activeId);
+      if (!tab.showSftp) patchTab(id, { showSftp: true });
+      setManagerAutoOpen("files", !visible);
+      return;
+    }
+    // 固定显示时点击收起改为自动隐藏窄轨，保留可展开 / 收起的边缘按钮
+    if (tab.showSftp) {
+      setManagerMode("files", "auto");
+      return;
+    }
+    patchTab(id, { showSftp: true });
+  }
+
+  function collapseSessionsToAuto() {
+    if (sidebarMode === "pinned") setSidebarMode("auto");
+    setManagerAutoOpen("sessions", false);
+  }
+
+  function collapseFilesToAuto() {
+    if (filePanelMode === "pinned") setFilePanelMode("auto");
+    setManagerAutoOpen("files", false);
+  }
+
+  function closeFilesPanel() {
+    collapseFilesToAuto();
   }
 
   function dockMaxWidth(target: DockResizeTarget) {
-    const otherDockWidth =
-      target === "sidebar"
-        ? filesActive && filePanelSide === "right"
-          ? fileWidth
-          : 0
-        : sidebarOpen && (!filesActive || filePanelSide === "right")
-          ? sidebarWidth
-          : 0;
+    let otherDockWidth = 0;
+    if (target === "sidebar") {
+      if (filesActive) {
+        otherDockWidth += filePanelMode === "pinned" ? fileWidth : AUTO_RAIL_W;
+      }
+    } else {
+      otherDockWidth += sidebarMode === "pinned" ? sidebarWidth : AUTO_RAIL_W;
+    }
     const maxLimit = Math.round(window.innerWidth - otherDockWidth - 360);
     return Math.min(DOCK_MAX_W, Math.max(DOCK_MIN_W, maxLimit));
   }
 
   function applyDockWidth(target: DockResizeTarget, next: number) {
-    if (target === "sidebar") {
-      setSidebarWidth(next);
-    } else {
-      setFileWidth(next);
-      // 文件管理在左侧时与连接列表占用同一个槽位，宽度保持同步
-      if (filePanelSide === "left") setSidebarWidth(next);
-    }
+    if (target === "sidebar") setSidebarWidth(next);
+    else setFileWidth(next);
   }
 
   function nudgeDockWidth(
@@ -1092,6 +1910,212 @@ export default function App() {
     window.addEventListener("blur", onUp);
   }
 
+  const managerDropZoneAt = (x: number, y: number) => {
+    const el = document.elementFromPoint(x, y) as HTMLElement | null;
+    const zoneEl = el?.closest?.(".manager-drop-zone") as HTMLElement | null;
+    const zone = zoneEl?.dataset.zone;
+    return zone === "left" || zone === "right" ? zone : null;
+  };
+
+  const handleManagerDrop = (
+    zone: "left" | "right",
+    managerId?: ManagerId,
+  ) => {
+    const id = managerId ?? draggingManager;
+    if (!id) return;
+    const label = id === "sessions" ? "连接列表" : "文件管理";
+    const other: ManagerId = id === "sessions" ? "files" : "sessions";
+    const otherSide = other === "sessions" ? sidebarSide : filePanelSide;
+    if (otherSide === zone) {
+      // 目标侧已有另一个管理器：统一收为自动隐藏窄轨并关闭，避免同一侧同时展开两个侧边栏
+      if (other === "sessions") {
+        if (sidebarMode === "pinned") setSidebarMode("auto");
+      } else if (filePanelMode === "pinned") {
+        setFilePanelMode("auto");
+      }
+      setManagerAutoOpen(other, false);
+    }
+    setManagerSide(id, zone);
+    setManagerMode(id, "pinned");
+    toast(`${label}已固定到${zone === "left" ? "左" : "右"}侧`, "ok");
+    setDraggingManager(null);
+    setManagerDropZone(null);
+  };
+
+  const startManagerPointerDrag = (
+    ev: ReactPointerEvent,
+    managerId: ManagerId,
+  ) => {
+    if (ev.button !== 0) return;
+    beginPointerDrag(ev, {
+      threshold: 5,
+      onStart: () => {
+        setDraggingManager(managerId);
+        setManagerDropZone(null);
+      },
+      onMove: (x, y) => {
+        const zone = managerDropZoneAt(x, y);
+        setManagerDropZone((prev) => (prev === zone ? prev : zone));
+      },
+      onEnd: (x, y, _event, cancelled) => {
+        const zone = cancelled ? null : managerDropZoneAt(x, y);
+        if (zone) {
+          handleManagerDrop(zone, managerId);
+        } else {
+          setDraggingManager(null);
+          setManagerDropZone(null);
+        }
+      },
+    });
+  };
+
+  const renderPaneHead = (t: Tab, isActive: boolean, s: Session | undefined) => {
+    const name = tabNames.get(t.id);
+    const isFiles = s?.kind === "ssh" || s?.kind === "local";
+    return (
+      <div
+        className={`pane-head${isActive ? " active" : ""}`}
+        onClick={() => selectTab(t.id)}
+        onPointerDown={(ev) => startTabPointerDrag(ev, t.id)}
+        onContextMenu={(ev) =>
+          openContextMenu(
+            ev,
+            [
+              {
+                label: "重新连接",
+                disabled: t.status === "open" || t.status === "connecting",
+                onSelect: () => retryTab(t.id),
+              },
+              {
+                label: tabFilesVisible(t) ? "收起文件面板" : "打开文件面板",
+                disabled: !isFiles,
+                onSelect: () => toggleTabFiles(t.id),
+              },
+              {
+                label: "常用命令速查",
+                disabled: !isFiles,
+                onSelect: () => {
+                  focusTabInLayout(t.id);
+                  setShowCommands(true);
+                },
+              },
+              { separator: true },
+              { label: "移出分屏", onSelect: () => removePane(t.id) },
+              { label: "退出分屏", onSelect: exitSplit },
+              { separator: true },
+              {
+                label: "关闭窗口",
+                danger: true,
+                onSelect: () => closeTab(t.id),
+              },
+            ],
+            {
+              title: name?.label ?? t.title,
+              note:
+                s && s.kind !== "local"
+                  ? `${s.user ? `${s.user}@` : ""}${s.host}:${s.port}`
+                  : undefined,
+            },
+          )
+        }
+        title="拖动标题栏调整窗口位置（可拖到其他窗口四边分屏或中间交换），右键查看更多操作"
+      >
+        <span className="pane-grip" aria-hidden="true">
+          <IconGrip size={12} />
+        </span>
+        <span className={`tab-dot ${t.status}`} />
+        <span className="pane-title">{name?.label ?? t.title}</span>
+        {s && s.kind !== "local" && (
+          <span className="pane-sub">
+            {s.user ? `${s.user}@` : ""}
+            {s.host}
+          </span>
+        )}
+        <span className="pane-spacer" />
+        <button
+          type="button"
+          className="pane-btn"
+          title="移出分屏（保留窗口标签）"
+          aria-label="移出分屏"
+          onClick={(ev) => {
+            ev.stopPropagation();
+            removePane(t.id);
+          }}
+        >
+          <IconClose size={12} />
+        </button>
+      </div>
+    );
+  };
+
+  const renderTabContent = (t: Tab, isActive: boolean) => {
+    const s = sessions.find((x) => x.id === t.sessionId);
+    if (!s) return null;
+    return (
+      <div
+        className="term-area"
+        data-zoom-region={s.kind === "ssh" || s.kind === "local" ? "terminal" : undefined}
+      >
+        {s.kind === "vnc" ? (
+          <Suspense
+            fallback={
+              <div className="term-overlay">
+                <span className="spinner" />
+                正在加载远程桌面组件…
+              </div>
+            }
+          >
+            <VncPane
+              tab={t}
+              session={s}
+              active={isActive}
+              onStatus={handleStatus}
+              onNeedCredentials={requestVncCredentials}
+              onRetry={retryTab}
+              onCloseTab={closeTab}
+            />
+          </Suspense>
+        ) : s.kind === "rdp" ? (
+          <Suspense
+            fallback={
+              <div className="term-overlay">
+                <span className="spinner" />
+                正在加载 RDP 组件…
+              </div>
+            }
+          >
+            <RdpPane
+              tab={t}
+              session={s}
+              active={isActive}
+              onStatus={handleStatus}
+              onRetry={retryTab}
+              onCloseTab={closeTab}
+            />
+          </Suspense>
+        ) : (
+          <TerminalPane
+            tab={t}
+            session={s}
+            active={isActive}
+            showFiles={tabFilesVisible(t)}
+            onInfo={handleInfo}
+            onStatus={handleStatus}
+            onFailed={handleFailed}
+            onRetry={retryTab}
+            onCloseTab={closeTab}
+            onToggleFiles={() => toggleTabFiles(t.id)}
+            onShowCommands={() => {
+              selectTab(t.id);
+              setShowCommands(true);
+            }}
+            onToast={toast}
+          />
+        )}
+      </div>
+    );
+  };
+
   const filePanels = tabs.map((t) => {
     const s = sessions.find((x) => x.id === t.sessionId);
     if (!s || (s.kind !== "ssh" && s.kind !== "local") || !t.showSftp) {
@@ -1113,12 +2137,10 @@ export default function App() {
             label={s.name}
             subtitle={s.user ? `${s.user}@${s.host}` : s.host}
             onToast={toast}
-            onClose={showConnectionsList}
+            onClose={closeFilesPanel}
             fontScale={uiScales.files}
-            filePanelSide={filePanelSide}
-            onToggleFilePanelSide={() =>
-              setFilePanelSide((side) => (side === "left" ? "right" : "left"))
-            }
+            managerMode={filePanelMode}
+            onManagerDragStart={(ev) => startManagerPointerDrag(ev, "files")}
           />
         ) : (
           <LocalFilesPanel
@@ -1126,94 +2148,203 @@ export default function App() {
             label={s.name}
             subtitle="本机文件系统"
             onToast={toast}
-            onClose={showConnectionsList}
+            onClose={closeFilesPanel}
             fontScale={uiScales.files}
-            filePanelSide={filePanelSide}
-            onToggleFilePanelSide={() =>
-              setFilePanelSide((side) => (side === "left" ? "right" : "left"))
-            }
+            managerMode={filePanelMode}
+            onManagerDragStart={(ev) => startManagerPointerDrag(ev, "files")}
           />
         )}
       </div>
     );
   });
 
+  const sessionsOrder = sidebarSide === "left" ? 0 : 4;
+  const filesOrder = filePanelSide === "left" ? 1 : 3;
+
+  const renderDockResizer = (
+    target: DockResizeTarget,
+    side: ManagerSide,
+    width: number,
+    label: string,
+  ) => (
+    <div
+      className="left-dock-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-valuemin={DOCK_MIN_W}
+      aria-valuemax={DOCK_MAX_W}
+      aria-valuenow={width}
+      tabIndex={0}
+      title="拖动或使用左右方向键调整宽度"
+      onKeyDown={(ev) => nudgeDockWidth(ev, side, target)}
+      onPointerDown={(ev) => startDockResize(ev, side, target)}
+    />
+  );
+
+  const sidebarPanel = (
+    <Sidebar
+      sessions={sessions}
+      activeSessionId={activeTab?.sessionId ?? null}
+      onOpen={openSession}
+      onNew={() => openEditor("new")}
+      onEdit={(s) => openEditor(s)}
+      onDelete={(s) => setDeleting(s)}
+      onDuplicate={duplicateSession}
+      onArrange={arrangeSessions}
+      onKnownHosts={() => setShowKnownHosts(true)}
+      onAbout={() => setShowAbout(true)}
+      onSettings={() => setShowSettings(true)}
+      onImport={importSshConfig}
+      onImportSessions={importSessionsJson}
+      onExportSessions={exportSessionsJson}
+      onImportConfig={importConfigBackup}
+      onExportConfig={exportConfigBackup}
+      onToast={toast}
+      onCollapse={collapseSessionsToAuto}
+      fontScale={uiScales.sidebar}
+      managerMode={sidebarMode}
+      onManagerDragStart={(ev) => startManagerPointerDrag(ev, "sessions")}
+    />
+  );
+
+  const managersShareSide =
+    filesActive && sidebarSide === filePanelSide;
+
+  const sessionsPinnedPanel = (
+    <div
+      className={`left-dock dock-sessions ${sidebarSide}${
+        dockResizing === "sidebar" ? " resizing" : ""
+      }`}
+      style={{ width: sidebarWidth }}
+    >
+      <div className="left-dock-body">
+        <div className="left-dock-menu">{sidebarPanel}</div>
+      </div>
+      {renderDockResizer("sidebar", sidebarSide, sidebarWidth, "拖动调整连接列表宽度")}
+    </div>
+  );
+
+  const filesPinnedPanel = (
+    <div
+      className={`file-dock dock-files ${filePanelSide}${
+        dockResizing === "file" ? " resizing" : ""
+      }`}
+      style={{ width: fileWidth }}
+    >
+      <div className="left-dock-body">{filePanels}</div>
+      {renderDockResizer("file", filePanelSide, fileWidth, "拖动调整文件管理宽度")}
+    </div>
+  );
+
+  const sessionsPinned = sidebarMode === "pinned";
+  const filesPinned = filePanelMode === "pinned";
+
+  const sidebarDock = managersShareSide ? null : (
+    <AutoHideDock
+      id="sessions"
+      side={sidebarSide}
+      order={sessionsOrder}
+      width={sidebarWidth}
+      open={sessionsPinned || autoOpen.sessions}
+      pinned={sessionsPinned}
+      pinnedPanel={sessionsPinned ? sessionsPinnedPanel : undefined}
+      label="连接列表"
+      railIcon={<BrandMark className="brand-mark sidebar-rail-mark" />}
+      railBadge={
+        sessions.length > 0 ? (
+          <span className="sidebar-rail-count">{sessions.length}</span>
+        ) : null
+      }
+      resizer={renderDockResizer("sidebar", sidebarSide, sidebarWidth, "拖动调整连接列表宽度")}
+      onOpen={() => setManagerAutoOpen("sessions", true)}
+      onClose={() => setManagerAutoOpen("sessions", false)}
+      onToggle={collapseSessionsToAuto}
+    >
+      {sidebarPanel}
+    </AutoHideDock>
+  );
+
+  const filesDock =
+    !filesActive || managersShareSide ? null : (
+      <AutoHideDock
+        id="files"
+        side={filePanelSide}
+        order={filesOrder}
+        width={fileWidth}
+        open={filesPinned || autoOpen.files}
+        pinned={filesPinned}
+        pinnedPanel={filesPinned ? filesPinnedPanel : undefined}
+        label="文件管理"
+        railIcon={
+          <span className="sidebar-rail-folder" aria-hidden="true">
+            <IconFolder size={16} />
+          </span>
+        }
+        resizer={renderDockResizer("file", filePanelSide, fileWidth, "拖动调整文件管理宽度")}
+        onOpen={() => setManagerAutoOpen("files", true)}
+        onClose={() => setManagerAutoOpen("files", false)}
+        onToggle={collapseFilesToAuto}
+      >
+        <div className="left-dock-body">{filePanels}</div>
+      </AutoHideDock>
+    );
+
+  const sharedAutoDock = managersShareSide ? (
+    <AutoHideColumn
+      side={sidebarSide}
+      order={Math.min(sessionsOrder, filesOrder)}
+      items={[
+        {
+          id: "sessions",
+          label: "连接列表",
+          open: sessionsPinned || autoOpen.sessions,
+          pinned: sessionsPinned,
+          width: sidebarWidth,
+          railIcon: <BrandMark className="brand-mark sidebar-rail-mark" />,
+          railBadge:
+            sessions.length > 0 ? (
+              <span className="sidebar-rail-count">{sessions.length}</span>
+            ) : null,
+          resizer: renderDockResizer(
+            "sidebar",
+            sidebarSide,
+            sidebarWidth,
+            "拖动调整连接列表宽度",
+          ),
+          pinnedPanel: sessionsPinned ? sessionsPinnedPanel : undefined,
+          onOpen: () => setManagerAutoOpen("sessions", true),
+          onClose: () => setManagerAutoOpen("sessions", false),
+          onToggle: sessionsPinned ? collapseSessionsToAuto : undefined,
+          children: sidebarPanel,
+        },
+        {
+          id: "files",
+          label: "文件管理",
+          open: filesPinned || autoOpen.files,
+          pinned: filesPinned,
+          width: fileWidth,
+          railIcon: (
+            <span className="sidebar-rail-folder" aria-hidden="true">
+              <IconFolder size={16} />
+            </span>
+          ),
+          resizer: renderDockResizer("file", filePanelSide, fileWidth, "拖动调整文件管理宽度"),
+          pinnedPanel: filesPinned ? filesPinnedPanel : undefined,
+          onOpen: () => setManagerAutoOpen("files", true),
+          onClose: () => setManagerAutoOpen("files", false),
+          onToggle: filesPinned ? collapseFilesToAuto : undefined,
+          children: <div className="left-dock-body">{filePanels}</div>,
+        },
+      ]}
+    />
+  ) : null;
+
   return (
     <div className="app">
-      {!filesOnLeft && (
-        <div
-          className={`left-dock${dockResizing === "sidebar" ? " resizing" : ""}`}
-          style={sidebarOpen ? { width: sidebarWidth } : undefined}
-        >
-          <div className="left-dock-body">
-            <div className="left-dock-menu">
-              {sidebarOpen ? (
-                <Sidebar
-                  sessions={sessions}
-                  activeSessionId={activeTab?.sessionId ?? null}
-                  onOpen={openSession}
-                  onNew={() => openEditor("new")}
-                  onEdit={(s) => openEditor(s)}
-                  onDelete={(s) => setDeleting(s)}
-                  onDuplicate={duplicateSession}
-                  onArrange={arrangeSessions}
-                  onKnownHosts={() => setShowKnownHosts(true)}
-                  onAbout={() => setShowAbout(true)}
-                  onSettings={() => setShowSettings(true)}
-                  onImport={importSshConfig}
-                  onImportSessions={importSessionsJson}
-                  onExportSessions={exportSessionsJson}
-                  onToast={toast}
-                  onCollapse={() => setSidebarOpen(false)}
-                  onShowFiles={showFilesPanel}
-                  filesAvailable={canShowFiles}
-                  showFilesSwitch={filePanelSide === "left"}
-                  fontScale={uiScales.sidebar}
-                />
-              ) : (
-                <aside
-                  className="sidebar-rail"
-                  aria-label="已收起的侧边栏"
-                  data-zoom-region="sidebar"
-                  style={{ "--ui-scale": uiScales.sidebar } as CSSProperties}
-                >
-                  <button
-                    type="button"
-                    className="sidebar-rail-expand"
-                    onClick={() => setSidebarOpen(true)}
-                    title={`展开侧边栏（${IS_MAC ? "⌘B" : "Ctrl+Shift+B"}）`}
-                    aria-label="展开侧边栏"
-                  >
-                    <BrandMark className="brand-mark sidebar-rail-mark" />
-                    <span className="sidebar-rail-chev" aria-hidden="true">
-                      <IconChevron size={13} />
-                    </span>
-                    <span className="sidebar-rail-label">连接列表</span>
-                    {sessions.length > 0 && (
-                      <span className="sidebar-rail-count">{sessions.length}</span>
-                    )}
-                  </button>
-                </aside>
-              )}
-            </div>
-          </div>
-          {sidebarOpen && (
-            <div
-              className="left-dock-resizer"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="拖动调整连接列表宽度"
-              aria-valuemin={DOCK_MIN_W}
-              aria-valuemax={DOCK_MAX_W}
-              aria-valuenow={sidebarWidth}
-              tabIndex={0}
-              title="拖动或使用左右方向键调整宽度"
-              onKeyDown={(ev) => nudgeDockWidth(ev, "left", "sidebar")}
-              onPointerDown={(ev) => startDockResize(ev, "left", "sidebar")}
-            />
-          )}
-        </div>
-      )}
+      {sidebarDock}
+      {filesDock}
+      {sharedAutoDock}
 
       <div className="main">
         <div className="tabbar-row" data-layout={tabLayout}>
@@ -1242,11 +2373,21 @@ export default function App() {
                     if (el) tabElsRef.current.set(t.id, el);
                     else tabElsRef.current.delete(t.id);
                   }}
-                  className={`tab ${t.id === activeId ? "active" : ""}`}
+                  data-tab-id={t.id}
+                  className={`tab ${t.id === activeId ? "active" : ""}${
+                    dragTabId === t.id ? " dragging" : ""
+                  }${
+                    tabReorderHint?.id === t.id
+                      ? tabReorderHint.after
+                        ? " drop-after"
+                        : " drop-before"
+                      : ""
+                  }`}
                   onClick={() => selectTab(t.id)}
                   onAuxClick={(e) => {
                     if (e.button === 1) closeTab(t.id);
                   }}
+                  onPointerDown={(e) => startTabPointerDrag(e, t.id)}
                   onContextMenu={(e) => {
                     const s = sessions.find((x) => x.id === t.sessionId);
                     const isSsh = s?.kind === "ssh";
@@ -1270,6 +2411,38 @@ export default function App() {
                           disabled: tabIndex === tabs.length - 1,
                           onSelect: () => closeTabsRight(t.id),
                         },
+                        ...(splitLiveIds.includes(t.id)
+                          ? [
+                              {
+                                label: "移出分屏",
+                                onSelect: () => removePane(t.id),
+                              },
+                            ]
+                          : [
+                              {
+                                label: "在左侧分屏",
+                                disabled: tabs.length < 2,
+                                onSelect: () => splitTabBeside(t.id, "left"),
+                              },
+                              {
+                                label: "在右侧分屏",
+                                disabled: tabs.length < 2,
+                                onSelect: () => splitTabBeside(t.id, "right"),
+                              },
+                              {
+                                label: "在上方分屏",
+                                disabled: tabs.length < 2,
+                                onSelect: () => splitTabBeside(t.id, "top"),
+                              },
+                              {
+                                label: "在下方分屏",
+                                disabled: tabs.length < 2,
+                                onSelect: () => splitTabBeside(t.id, "bottom"),
+                              },
+                            ]),
+                        ...(splitActive
+                          ? [{ label: "退出分屏", onSelect: exitSplit }]
+                          : []),
                         { separator: true },
                         {
                           label: "重新连接",
@@ -1277,19 +2450,19 @@ export default function App() {
                           onSelect: () => retryTab(t.id),
                         },
                         {
-                          label: t.showSftp
+                          label: tabFilesVisible(t)
                             ? "收起文件面板"
                             : isSsh
                               ? "打开 SFTP 文件面板"
                               : "打开本机文件面板",
                           disabled: !isFiles,
-                          onSelect: () => patchTab(t.id, { showSftp: !t.showSftp }),
+                          onSelect: () => toggleTabFiles(t.id),
                         },
                         {
                           label: "常用命令速查",
                           disabled: !isFiles,
                           onSelect: () => {
-                            setActiveId(t.id);
+                            focusTabInLayout(t.id);
                             setShowCommands(true);
                           },
                         },
@@ -1366,6 +2539,24 @@ export default function App() {
                   </button>
                 </>
               )}
+              <button
+                type="button"
+                className={`tabbar-mode tabbar-split${splitActive ? " active" : ""}`}
+                onClick={toggleSplit}
+                disabled={!splitActive && tabs.length < 2}
+                title={
+                  splitActive
+                    ? "退出分屏，恢复单窗口"
+                    : tabs.length < 2
+                      ? "至少打开两个连接窗口才能分屏"
+                      : "分屏：同时展示最多 4 个连接窗口（也可将标签拖到终端区域的左 / 右 / 上 / 下边缘）"
+                }
+                aria-label={splitActive ? "退出分屏" : "分屏"}
+                aria-pressed={splitActive}
+              >
+                <IconSplit size={14} />
+                <span>{splitActive ? "退出分屏" : "分屏"}</span>
+              </button>
               <TabSwitcher
                 tabs={tabs}
                 activeId={activeId}
@@ -1414,12 +2605,10 @@ export default function App() {
                   <span>常用命令</span>
                 </button>
                 <button
-                  className={`sftp-entry ${activeTab.showSftp ? "on" : ""}`}
-                  onClick={() =>
-                    patchTab(activeTab.id, { showSftp: !activeTab.showSftp })
-                  }
+                  className={`sftp-entry ${filesVisible ? "on" : ""}`}
+                  onClick={() => toggleTabFiles(activeTab.id)}
                   title={
-                    activeTab.showSftp
+                    filesVisible
                       ? activeSession.kind === "ssh"
                         ? "收起 SFTP 文件面板"
                         : "收起本机文件面板"
@@ -1430,13 +2619,16 @@ export default function App() {
                 >
                   <IconFolder size={14} />
                   <span>{activeSession.kind === "ssh" ? "SFTP 文件" : "本机文件"}</span>
-                  {activeTab.showSftp && <span className="sftp-entry-dot" />}
+                  {filesVisible && <span className="sftp-entry-dot" />}
                 </button>
               </div>
             )}
         </div>
 
-        <div className="workspace">
+        <div
+          ref={splitRef}
+          className={`workspace${splitActive ? " split" : ""}`}
+        >
           {tabs.length === 0 ? (
             <div className="empty">
               <svg width="150" height="150" viewBox="0 0 1024 1024" aria-hidden>
@@ -1496,83 +2688,87 @@ export default function App() {
               const s = sessions.find((x) => x.id === t.sessionId);
               if (!s) return null;
               const isActive = t.id === activeId;
+              const splitIdx = splitLiveIds.indexOf(t.id);
+              const visible = splitActive ? splitIdx >= 0 : isActive;
+              const splitRect = splitActive ? splitLayout?.rects.get(t.id) : undefined;
+              const hint = tabDropHint?.targetId === t.id ? tabDropHint.zone : null;
+              const hintText =
+                hint === "center"
+                  ? dragTabId && splitLiveIds.includes(dragTabId)
+                    ? "交换窗口位置"
+                    : "切换到此窗口"
+                  : hint === "left"
+                    ? "在左侧分屏"
+                    : hint === "right"
+                      ? "在右侧分屏"
+                      : hint === "top"
+                        ? "在上方分屏"
+                        : "在下方分屏";
+              const paneStyle: CSSProperties = splitActive
+                ? {
+                    display: visible ? "flex" : "none",
+                    position: "absolute",
+                    left: splitRect?.x ?? 0,
+                    top: splitRect?.y ?? 0,
+                    width: splitRect?.w ?? 0,
+                    height: splitRect?.h ?? 0,
+                  }
+                : { display: visible ? "flex" : "none", flexGrow: 1 };
               return (
                 <div
                   key={t.id}
-                  style={{
-                    display: isActive ? "flex" : "none",
-                    flex: 1,
-                    minWidth: 0,
-                    minHeight: 0,
-                  }}
+                  data-tab-id={t.id}
+                  className={`tab-pane${visible ? " visible" : ""}${
+                    splitActive ? " split-pane" : ""
+                  }${isActive ? " active" : ""}`}
+                  style={paneStyle}
+                  onMouseDown={
+                    splitActive
+                      ? (ev) => {
+                          // 拖动标题栏时不要先切换聚焦，避免文件面板显隐改变布局导致落点偏移
+                          const target = ev.target as HTMLElement | null;
+                          if (target?.closest?.(".pane-head")) return;
+                          if (!isActive) selectTab(t.id);
+                        }
+                      : undefined
+                  }
                 >
-                  <div
-                    className="term-area"
-                    data-zoom-region={
-                      s.kind === "ssh" || s.kind === "local" ? "terminal" : undefined
-                    }
-                  >
-                    {s.kind === "vnc" ? (
-                      <Suspense
-                        fallback={
-                          <div className="term-overlay">
-                            <span className="spinner" />
-                            正在加载远程桌面组件…
-                          </div>
-                        }
-                      >
-                        <VncPane
-                          tab={t}
-                          session={s}
-                          active={isActive}
-                          onStatus={handleStatus}
-                          onNeedCredentials={requestVncCredentials}
-                          onRetry={retryTab}
-                          onCloseTab={closeTab}
-                        />
-                      </Suspense>
-                    ) : s.kind === "rdp" ? (
-                      <Suspense
-                        fallback={
-                          <div className="term-overlay">
-                            <span className="spinner" />
-                            正在加载 RDP 组件…
-                          </div>
-                        }
-                      >
-                        <RdpPane
-                          tab={t}
-                          session={s}
-                          active={isActive}
-                          onStatus={handleStatus}
-                          onRetry={retryTab}
-                          onCloseTab={closeTab}
-                        />
-                      </Suspense>
-                    ) : (
-                      <TerminalPane
-                        tab={t}
-                        session={s}
-                        active={isActive}
-                        showFiles={t.showSftp}
-                        onInfo={handleInfo}
-                        onStatus={handleStatus}
-                        onFailed={handleFailed}
-                        onRetry={retryTab}
-                        onCloseTab={closeTab}
-                        onToggleFiles={() => patchTab(t.id, { showSftp: !t.showSftp })}
-                        onShowCommands={() => {
-                          setActiveId(t.id);
-                          setShowCommands(true);
-                        }}
-                        onToast={toast}
-                      />
-                    )}
-                  </div>
+                  {splitActive && renderPaneHead(t, isActive, s)}
+                  {renderTabContent(t, isActive)}
+                  {hint && (
+                    <div className={`pane-drop-hint ${hint}`}>
+                      {hintText}
+                    </div>
+                  )}
                 </div>
               );
             })
           )}
+          {splitActive &&
+            splitLayout?.dividers.map((d) => (
+              <div
+                key={d.path.join("-")}
+                className={`split-resizer ${
+                  d.dir === "row" ? "split-resizer-col" : "split-resizer-row"
+                }`}
+                style={{ left: d.x, top: d.y, width: d.w, height: d.h }}
+                role="separator"
+                tabIndex={0}
+                aria-orientation={d.dir === "row" ? "vertical" : "horizontal"}
+                aria-label={d.dir === "row" ? "调整左右分屏宽度" : "调整上下分屏高度"}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(d.ratio * 100)}
+                title={
+                  d.dir === "row"
+                    ? "拖动调整左右分屏宽度（双击恢复均分）"
+                    : "拖动调整上下分屏高度（双击恢复均分）"
+                }
+                onPointerDown={(ev) => startSplitResize(d.path, d.dir, ev)}
+                onDoubleClick={() => resetSplitRatio(d.path)}
+                onKeyDown={(ev) => nudgeSplitRatio(d.path, d.dir, ev)}
+              />
+            ))}
         </div>
 
         <div className="statusbar">
@@ -1641,30 +2837,6 @@ export default function App() {
         </div>
       </div>
 
-      <div
-        className={`file-dock ${filePanelSide}${dockResizing === "file" ? " resizing" : ""}`}
-        style={{ width: fileWidth, display: filesActive ? "flex" : "none" }}
-      >
-        <div className="left-dock-body">{filePanels}</div>
-        <div
-          className="left-dock-resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="拖动调整文件管理宽度"
-          aria-valuemin={DOCK_MIN_W}
-          aria-valuemax={DOCK_MAX_W}
-          aria-valuenow={fileWidth}
-          tabIndex={0}
-          title="拖动或使用左右方向键调整宽度"
-          onKeyDown={(ev) =>
-            nudgeDockWidth(ev, filePanelSide === "left" ? "left" : "right", "file")
-          }
-          onPointerDown={(ev) =>
-            startDockResize(ev, filePanelSide === "left" ? "left" : "right", "file")
-          }
-        />
-      </div>
-
       {editing && (
         <SessionDialog
           initial={editing === "new" ? null : editing}
@@ -1686,6 +2858,8 @@ export default function App() {
               activeTab.shell,
               activeSession.shell,
             )}
+            session={activeSession}
+            onToast={toast}
             onInsert={(text) => {
               const termId = activeTab.id;
               setShowCommands(false);
@@ -1808,6 +2982,57 @@ export default function App() {
         />
       )}
 
+      {pendingConfigImport && (() => {
+        const { plan, fileName } = pendingConfigImport;
+        const summary = configImportSummary(plan);
+        const settingsParts = [
+          summary.hasTheme ? "主题配色" : null,
+          summary.hasPrefs ? "界面/终端偏好" : null,
+          summary.hasLayout ? "布局与面板宽度" : null,
+          summary.hasSnippets ? `快捷片段 ${plan.settings.snippets?.length ?? 0} 条` : null,
+          summary.hasFavorites ? `命令收藏 ${plan.settings.commandFavorites?.length ?? 0} 条` : null,
+        ].filter(Boolean);
+        const tone = plan.legacySessions || !summary.hasSettings ? "info" : "warn";
+        return (
+          <ConfirmDialog
+            title="导入配置"
+            confirmText={configImportBusy ? "导入中…" : "确认导入"}
+            message={
+              <div className="config-import-confirm">
+                <div>
+                  文件：<code>{fileName}</code>
+                </div>
+                <div>
+                  {plan.legacySessions
+                    ? `旧版会话 JSON：包含 ${summary.sessions} 个连接。`
+                    : `包含 ${summary.sessions} 个连接${
+                        settingsParts.length > 0
+                          ? `，以及 ${settingsParts.join("、")}`
+                          : ""
+                      }。`}
+                </div>
+                <div className={`config-import-note ${tone}`}>
+                  {settingsParts.length === 0
+                    ? "导入时连接按 id 合并，已存在的连接会跳过；不会改动当前主题与界面设置。文件不包含密码与密钥，导入后已保存的凭据不受影响。"
+                    : "导入时连接按 id 合并，已存在的连接会跳过；主题、偏好、布局与快捷片段会覆盖当前本机设置。文件不包含密码与密钥，导入后已保存的凭据不受影响。"}
+                </div>
+              </div>
+            }
+            onConfirm={() => {
+              if (configImportBusy) return;
+              setConfigImportBusy(true);
+              void applyConfigImport(plan).finally(() => {
+                setConfigImportBusy(false);
+                setPendingConfigImport(null);
+              });
+            }}
+            onClose={() => {
+              if (!configImportBusy) setPendingConfigImport(null);
+            }}
+          />
+        );
+      })()}
+
       {showForwards && activeTab && activeSession && (
         <ForwardDialog
           termId={activeTab.id}
@@ -1829,10 +3054,37 @@ export default function App() {
           onUiScaleChange={changeUiScale}
           tabLayout={tabLayout}
           onTabLayoutChange={setTabLayout}
-          filePanelSide={filePanelSide}
-          onFilePanelSideChange={setFilePanelSide}
+          managerLayout={managerLayout}
+          onManagerPlacementChange={updateManagerPlacement}
+          onManagerLayoutReset={resetManagerLayout}
           onClose={() => setShowSettings(false)}
         />
+      )}
+
+      {draggingManager && (
+        <div className="manager-drop-overlay">
+          <div className="manager-drop-title">
+            拖动「{draggingManager === "sessions" ? "连接列表" : "文件管理"}」到目标位置
+          </div>
+          <div className="manager-drop-zones">
+            {(["left", "right"] as const).map((zone) => (
+              <div
+                key={zone}
+                data-zone={zone}
+                className={`manager-drop-zone ${zone}${
+                  managerDropZone === zone ? " on" : ""
+                }`}
+              >
+                <div className="manager-drop-zone-title">
+                  {zone === "left" ? "固定到左侧" : "固定到右侧"}
+                </div>
+                <div className="manager-drop-zone-hint">
+                  {zone === "left" ? "停靠在窗口左边缘" : "停靠在窗口右边缘"}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       <div className="toasts">

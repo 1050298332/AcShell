@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { FileEntry } from "../types";
@@ -20,13 +20,20 @@ import {
   retryTransfer,
   useTransfers,
 } from "../lib/transfers";
-import { ConfirmDialog, PromptDialog } from "./Modal";
+import { PromptDialog } from "./Modal";
 import { copyToClipboard, openContextMenu, type MenuItem } from "./ContextMenu";
 import { TextEditorDialog } from "./TextEditorDialog";
 import { FilePropsDialog } from "./FilePropsDialog";
 import { FilePermsDialog } from "./FilePermsDialog";
 import {
+  DeleteConfirmDialog,
+  ExtractChoiceDialog,
+  PasteConflictDialog,
+  UploadConflictDialog,
+} from "./FileOpDialogs";
+import {
   IconArchive,
+  IconClose,
   IconCopy,
   IconDownload,
   IconEdit,
@@ -34,6 +41,7 @@ import {
   IconFilePlus,
   IconFolder,
   IconFolderPlus,
+  IconGrip,
   IconHash,
   IconInfo,
   IconLink,
@@ -44,8 +52,6 @@ import {
   IconTrash,
   IconUp,
   IconUpload,
-  IconServer,
-  IconDockSide,
 } from "./Icons";
 
 function parentOf(path: string): string {
@@ -73,8 +79,8 @@ export function SftpPanel({
   subtitle,
   onToast,
   onClose,
-  filePanelSide,
-  onToggleFilePanelSide,
+  managerMode = "pinned",
+  onManagerDragStart,
   fontScale = 1,
 }: {
   termId: string;
@@ -85,8 +91,8 @@ export function SftpPanel({
   subtitle?: string;
   onToast: (text: string, tone?: "info" | "ok" | "error") => void;
   onClose: () => void;
-  filePanelSide: "left" | "right";
-  onToggleFilePanelSide: () => void;
+  managerMode?: "pinned" | "auto";
+  onManagerDragStart?: (ev: ReactPointerEvent) => void;
   fontScale?: number;
 }) {
   const [path, setPath] = useState(".");
@@ -110,7 +116,21 @@ export function SftpPanel({
   const [editor, setEditor] = useState<FileEntry | null>(null);
   const [propsEntry, setPropsEntry] = useState<FileEntry | null>(null);
   const [permsEntry, setPermsEntry] = useState<FileEntry | null>(null);
-  const [overwrite, setOverwrite] = useState<{ clip: FileClip; dir: string } | null>(null);
+  const [pasteConflict, setPasteConflict] = useState<{
+    clip: FileClip;
+    targetDir: string;
+    conflict: FileEntry;
+  } | null>(null);
+  const [uploadConflict, setUploadConflict] = useState<{
+    dir: string;
+    paths: string[];
+    conflicts: string[];
+  } | null>(null);
+  const [extractAsk, setExtractAsk] = useState<{
+    entry: FileEntry;
+    targetDir: string;
+    existingCount: number;
+  } | null>(null);
 
   const clip = useFileClip();
 
@@ -194,12 +214,8 @@ export function SftpPanel({
           setDragging(false);
           const paths: string[] = p.paths || [];
           if (!paths.length) return;
-          (async () => {
-            const dir = pathRef.current;
-            for (const file of paths) {
-              enqueueUpload(termId, file, dir);
-            }
-          })();
+          const dir = pathRef.current;
+          void queueUploads(paths, dir);
         }
       })
       .then((un) => {
@@ -212,6 +228,32 @@ export function SftpPanel({
     };
   }, [ready, termId, load, onToast]);
 
+  async function queueUploads(paths: string[], dir: string, announce = false) {
+    if (!paths.length) return;
+    const names = paths.map((p) => baseName(p));
+    let existing: FileEntry[] = [];
+    try {
+      existing = await api.sftpList(termId, dir);
+    } catch {
+      existing = dir === pathRef.current ? entries : [];
+    }
+    const existingNames = new Set(existing.map((e) => e.name));
+    const conflicts = Array.from(new Set(names.filter((n) => existingNames.has(n))));
+    if (conflicts.length === 0) {
+      for (const p of paths) enqueueUpload(termId, p, dir);
+      if (announce) {
+        onToast(
+          paths.length === 1
+            ? `已加入上传队列：${baseName(paths[0])}`
+            : `已加入上传队列：${paths.length} 项`,
+          "info",
+        );
+      }
+      return;
+    }
+    setUploadConflict({ dir, paths, conflicts });
+  }
+
   async function upload() {
     try {
       const picked = await openDialog({
@@ -220,10 +262,7 @@ export function SftpPanel({
       });
       if (!picked) return;
       const files = Array.isArray(picked) ? picked : [picked];
-      const dir = path;
-      for (const f of files) {
-        enqueueUpload(termId, f, dir);
-      }
+      await queueUploads(files, path);
     } catch (e) {
       onToast(`上传失败：${errText(e)}`, "error");
     }
@@ -238,9 +277,7 @@ export function SftpPanel({
       });
       if (!picked) return;
       const dirs = Array.isArray(picked) ? picked : [picked];
-      for (const d of dirs) {
-        enqueueUpload(termId, d, path);
-      }
+      await queueUploads(dirs, path);
     } catch (e) {
       onToast(`上传失败：${errText(e)}`, "error");
     }
@@ -283,6 +320,41 @@ export function SftpPanel({
     );
   }
 
+  function normalizeRemoteDir(dir: string): string {
+    const t = dir.replace(/\/+$/, "");
+    return t || "/";
+  }
+
+  async function performPaste(c: FileClip, targetDir: string, overwrite: boolean) {
+    const moving = c.mode === "cut";
+    setBusy(moving ? "正在移动…" : "正在复制…");
+    try {
+      if (overwrite) {
+        const targetPath = joinRemote(targetDir, c.name);
+        await api.sftpRemove(termId, targetPath);
+      }
+      const out = moving
+        ? await api.sftpMove(termId, [c.path], targetDir)
+        : await api.sftpCopy(termId, [c.path], targetDir);
+      if (moving) setFileClip(null);
+      if (out.length === 0) {
+        onToast(moving ? "文件已在目标目录中" : "未复制任何文件", "info");
+      } else {
+        onToast(
+          `${moving ? "已移动" : "已复制"} ${baseName(out[0])}${
+            overwrite ? "（已覆盖同名项目）" : ""
+          }`,
+          "ok",
+        );
+      }
+      await load(pathRef.current);
+    } catch (e) {
+      onToast(`${moving ? "移动" : "复制"}失败：${errText(e)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function pasteTo(targetDir: string) {
     const c = getFileClip();
     if (!c) return;
@@ -291,39 +363,37 @@ export function SftpPanel({
         onToast("暂不支持在不同 SSH 会话之间粘贴文件", "error");
         return;
       }
-      const moving = c.mode === "cut";
-      setBusy(moving ? "正在移动…" : "正在复制…");
-      try {
-        const out = moving
-          ? await api.sftpMove(termId, [c.path], targetDir)
-          : await api.sftpCopy(termId, [c.path], targetDir);
-        if (moving) setFileClip(null);
-        if (out.length === 0) {
-          onToast(moving ? "文件已在目标目录中" : "未复制任何文件", "info");
-        } else {
-          onToast(`${moving ? "已移动" : "已复制"} ${baseName(out[0])}`, "ok");
+      const sameParent =
+        normalizeRemoteDir(parentOf(c.path)) === normalizeRemoteDir(targetDir);
+      if (sameParent) {
+        if (c.mode === "cut") {
+          onToast("文件已在目标目录中", "info");
+          return;
         }
-        await load(pathRef.current);
-      } catch (e) {
-        onToast(`${moving ? "移动" : "复制"}失败：${errText(e)}`, "error");
-      } finally {
-        setBusy(null);
+        await performPaste(c, targetDir, false);
+        return;
       }
+      try {
+        const existing = await api.sftpList(termId, targetDir);
+        const conflict = existing.find((e) => e.name === c.name);
+        if (conflict) {
+          setPasteConflict({ clip: c, targetDir, conflict });
+          return;
+        }
+      } catch (e) {
+        onToast(`无法检查目标目录：${errText(e)}`, "error");
+        return;
+      }
+      await performPaste(c, targetDir, false);
       return;
     }
-    // 来自本机面板：走上传队列
+    // 来自本机面板：走上传队列（重名时先弹选择）
     if (c.mode === "cut") {
       onToast("跨面板粘贴仅支持复制，请先在本机面板使用「复制」", "error");
       return;
     }
     try {
-      const existing = await api.sftpList(termId, targetDir).catch(() => []);
-      if (existing.some((e) => e.name === c.name)) {
-        setOverwrite({ clip: c, dir: targetDir });
-        return;
-      }
-      enqueueUpload(termId, c.path, targetDir);
-      onToast(`已加入上传队列：${c.name}`, "info");
+      await queueUploads([c.path], targetDir, true);
     } catch (e) {
       onToast(`上传失败：${errText(e)}`, "error");
     }
@@ -356,6 +426,18 @@ export function SftpPanel({
     } finally {
       setBusy(null);
     }
+  }
+
+  function requestExtract(entry: FileEntry, here: boolean) {
+    if (here && entries.length > 0) {
+      setExtractAsk({
+        entry,
+        targetDir: pathRef.current,
+        existingCount: entries.length,
+      });
+      return;
+    }
+    void extractEntry(entry, here);
   }
 
   async function extractEntry(entry: FileEntry, here: boolean) {
@@ -414,6 +496,14 @@ export function SftpPanel({
       {dragging && <div className="drop-veil">松开鼠标，上传到当前目录</div>}
       <div className="sftp-head">
         <div className="sftp-titlebar">
+          <span
+            className="manager-grip"
+            title="拖动调整文件管理位置"
+            aria-label="拖动调整文件管理位置"
+            onPointerDown={(ev) => onManagerDragStart?.(ev)}
+          >
+            <IconGrip size={13} />
+          </span>
           <span className="sftp-title-icon">
             <IconFolder size={15} />
           </span>
@@ -441,25 +531,15 @@ export function SftpPanel({
             <IconRefresh size={13} />
           </button>
           <button
-            type="button"
-            className="dock-side-btn"
-            onClick={onToggleFilePanelSide}
-            title={
-              filePanelSide === "left"
-                ? "文件管理显示在左侧，点击切换到右侧"
-                : "文件管理显示在右侧，点击切换到左侧"
-            }
-            aria-label="切换文件管理显示在左侧或右侧"
-          >
-            <IconDockSide side={filePanelSide} size={13} />
-            <span>{filePanelSide === "left" ? "左侧" : "右侧"}</span>
-          </button>
-          <button
             className="icon-btn dock-switch-btn"
-            title={filePanelSide === "left" ? "切换到连接列表" : "收起文件面板"}
+            title={
+              managerMode === "auto"
+                ? "收起文件管理浮层（保留边缘标签）"
+                : "收起并设为自动隐藏（保留边缘标签）"
+            }
             onClick={onClose}
           >
-            <IconServer size={13} />
+            <IconClose size={13} />
           </button>
         </div>
 
@@ -677,12 +757,12 @@ export function SftpPanel({
                       {
                         label: "解压到当前目录",
                         icon: <IconArchive size={13} />,
-                        onSelect: () => extractEntry(e, true),
+                        onSelect: () => requestExtract(e, true),
                       },
                       {
                         label: `解压到「${archiveStem(e.name)}」文件夹`,
                         icon: <IconArchive size={13} />,
-                        onSelect: () => extractEntry(e, false),
+                        onSelect: () => requestExtract(e, false),
                       },
                     );
                   }
@@ -949,6 +1029,19 @@ export function SftpPanel({
           onSubmit={async (value) => {
             const name = value.trim();
             if (!name) return;
+            if (ask.kind !== "rename" && entries.some((e) => e.name === name)) {
+              onToast(`当前目录已存在同名项目「${name}」，请更换名称`, "error");
+              return;
+            }
+            if (
+              ask.kind === "rename" &&
+              ask.entry &&
+              name !== ask.entry.name &&
+              entries.some((e) => e.name === name && e.path !== ask.entry?.path)
+            ) {
+              onToast(`当前目录已存在同名项目「${name}」，请更换名称`, "error");
+              return;
+            }
             try {
               if (ask.kind === "mkdir") {
                 await api.sftpMkdir(termId, joinRemote(path, name));
@@ -986,20 +1079,9 @@ export function SftpPanel({
       )}
 
       {confirm && (
-        <ConfirmDialog
-          title="删除确认"
-          danger
-          confirmText="确认删除"
-          message={
-            <>
-              确定删除 <span className="mono">{confirm.name}</span> 吗？
-              <div className="hint">
-                {confirm.isDir
-                  ? "文件夹及其中的全部内容都会被递归删除，且无法恢复。"
-                  : "删除后无法恢复。"}
-              </div>
-            </>
-          }
+        <DeleteConfirmDialog
+          entry={confirm}
+          scopeLabel="远端文件"
           onConfirm={async () => {
             try {
               await api.sftpRemove(termId, confirm.path);
@@ -1014,25 +1096,79 @@ export function SftpPanel({
         />
       )}
 
-      {overwrite && (
-        <ConfirmDialog
-          title="覆盖确认"
-          danger
-          confirmText="覆盖上传"
-          message={
-            <>
-              目标目录已存在同名项目 <span className="mono">{overwrite.clip.name}</span>
-              ，继续上传会覆盖它。
-              <div className="hint">目标位置：{overwrite.dir}</div>
-            </>
-          }
-          onConfirm={() => {
-            const task = overwrite;
-            setOverwrite(null);
-            enqueueUpload(termId, task.clip.path, task.dir);
-            onToast(`已加入上传队列：${task.clip.name}`, "info");
+      {uploadConflict && (
+        <UploadConflictDialog
+          dir={uploadConflict.dir}
+          conflicts={uploadConflict.conflicts}
+          total={uploadConflict.paths.length}
+          onSkip={() => {
+            const task = uploadConflict;
+            setUploadConflict(null);
+            const conflictSet = new Set(task.conflicts);
+            const rest = task.paths.filter((p) => !conflictSet.has(baseName(p)));
+            for (const p of rest) enqueueUpload(termId, p, task.dir);
+            onToast(
+              rest.length > 0
+                ? `已跳过 ${task.conflicts.length} 项重名项目，加入上传队列 ${rest.length} 项`
+                : `已跳过 ${task.conflicts.length} 项重名项目`,
+              "info",
+            );
           }}
-          onClose={() => setOverwrite(null)}
+          onOverwrite={() => {
+            const task = uploadConflict;
+            setUploadConflict(null);
+            for (const p of task.paths) enqueueUpload(termId, p, task.dir);
+            onToast(
+              `已加入上传队列：${task.paths.length} 项（覆盖重名项目）`,
+              "info",
+            );
+          }}
+          onClose={() => setUploadConflict(null)}
+        />
+      )}
+
+      {pasteConflict && (
+        <PasteConflictDialog
+          name={pasteConflict.clip.name}
+          sourceLabel={pasteConflict.clip.mode === "cut" ? "移动" : "复制"}
+          targetDir={pasteConflict.targetDir}
+          conflictIsDir={pasteConflict.conflict.isDir}
+          moving={pasteConflict.clip.mode === "cut"}
+          onKeepBoth={() => {
+            const task = pasteConflict;
+            setPasteConflict(null);
+            void performPaste(task.clip, task.targetDir, false);
+          }}
+          onSkip={() => {
+            const name = pasteConflict.clip.name;
+            setPasteConflict(null);
+            onToast(`已跳过同名项目：${name}`, "info");
+          }}
+          onOverwrite={() => {
+            const task = pasteConflict;
+            setPasteConflict(null);
+            void performPaste(task.clip, task.targetDir, true);
+          }}
+          onClose={() => setPasteConflict(null)}
+        />
+      )}
+
+      {extractAsk && (
+        <ExtractChoiceDialog
+          entry={extractAsk.entry}
+          targetDir={extractAsk.targetDir}
+          existingCount={extractAsk.existingCount}
+          onExtractNew={() => {
+            const task = extractAsk;
+            setExtractAsk(null);
+            void extractEntry(task.entry, false);
+          }}
+          onExtractHere={() => {
+            const task = extractAsk;
+            setExtractAsk(null);
+            void extractEntry(task.entry, true);
+          }}
+          onClose={() => setExtractAsk(null)}
         />
       )}
 

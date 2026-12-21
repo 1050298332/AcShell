@@ -98,6 +98,17 @@
         window.__mockSecrets = secrets;
 
         const FS = {
+          "/": [
+            { name: "home", isDir: true, size: 4096 },
+            { name: "etc", isDir: true, size: 4096 },
+          ],
+          "/home": [
+            { name: "deploy", isDir: true, size: 4096 },
+          ],
+          "/etc": [
+            { name: "nginx.conf", size: 1204 },
+            { name: "hosts", size: 220 },
+          ],
           "/home/deploy": [
             { name: "app", isDir: true, size: 4096 },
             { name: "logs", isDir: true, size: 4096 },
@@ -132,6 +143,12 @@
 
         // 本机终端文件面板的预览目录
         const LOCAL_FS = {
+          "/": [
+            { name: "Users", isDir: true, size: 0 },
+          ],
+          "/Users": [
+            { name: "mock", isDir: true, size: 0 },
+          ],
           "/Users/mock": [
             { name: "Desktop", isDir: true, size: 0 },
             { name: "Documents", isDir: true, size: 0 },
@@ -154,6 +171,7 @@
           "/Users/mock/Downloads": [
             { name: "release-v1.2.tar.gz", size: 12582912 },
             { name: "installer.dmg", size: 83886080 },
+            { name: "latest-release", isLink: true, size: 0 },
           ],
           "/Users/mock/projects": [
             { name: "acshell", isDir: true, size: 0 },
@@ -175,7 +193,7 @@
           "/Users/mock/notes.md": "# 本周待办\n\n- 完成文件右键快捷操作\n- 验证 SFTP 压缩 / 解压\n- 更新 README\n",
           "/Users/mock/Desktop/todo.txt": "1. 备份数据库\n2. 检查日志\n3. 发布新版本\n",
           "/Users/mock/Documents/product-plan.md": "# 产品规划\n\n## 目标\n打造国产化多协议终端工作台。\n",
-          "/Users/mock/projects/acshell/package.json": "{\n  \"name\": \"acshell\",\n  \"version\": \"0.1.4\",\n  \"private\": true\n}\n",
+          "/Users/mock/projects/acshell/package.json": "{\n  \"name\": \"acshell\",\n  \"version\": \"0.1.5\",\n  \"private\": true\n}\n",
           "/Users/mock/projects/acshell/README.md": "# AcShell · 艾壳终端\n\nSSH / VNC / RDP / 本机终端 / SFTP / 本机文件。\n",
           "/Users/mock/projects/acshell/src/main.tsx": "import React from \"react\";\nimport { createRoot } from \"react-dom/client\";\n\ncreateRoot(document.getElementById(\"root\")!).render(<App />);\n",
         };
@@ -417,7 +435,7 @@
             size: ent.isDir ? 0 : ent.size || 0,
             modified: now - 3600,
             isDir: !!ent.isDir,
-            isLink: false,
+            isLink: !!ent.isLink,
             unix: true,
           };
         };
@@ -504,6 +522,7 @@
           },
           convertFileSrc: (p) => p,
           async invoke(cmd, args) {
+            (window.__mockInvokes = window.__mockInvokes || []).push({ cmd, args });
             switch (cmd) {
               case "plugin:event|listen": {
                 const id = nextEvent++;
@@ -542,12 +561,16 @@
                 window.__mockExportPath = args.path;
                 return sessions.length;
               }
-              case "sessions_import": {
-                const incoming = window.__mockImportSessions || [];
+              case "sessions_import":
+              case "sessions_import_list": {
+                const incoming =
+                  cmd === "sessions_import"
+                    ? window.__mockImportSessions || []
+                    : args.sessions || [];
                 let imported = 0;
                 let skipped = 0;
                 for (const s of incoming) {
-                  if (!s.id || sessions.some((x) => x.id === s.id)) {
+                  if (!s || !s.id || sessions.some((x) => x.id === s.id)) {
                     skipped++;
                     continue;
                   }
@@ -559,6 +582,17 @@
                   imported,
                   skipped,
                 };
+              }
+              case "config_export": {
+                window.__mockExportedConfig = JSON.parse(args.json);
+                window.__mockConfigExportText = args.json;
+                window.__mockExportPath = args.path;
+                return null;
+              }
+              case "config_import": {
+                if (typeof window.__mockConfigText === "string") return window.__mockConfigText;
+                if (window.__mockConfig !== undefined) return JSON.stringify(window.__mockConfig);
+                return "[]";
               }
               case "secret_get":
                 return secrets.get(args.sessionId) || null;
@@ -739,6 +773,10 @@
               }
               case "terminal_write": {
                 const bytes = Uint8Array.from(atob(args.data), (c) => c.charCodeAt(0));
+                (window.__mockTermWrites = window.__mockTermWrites || []).push({
+                  termId: args.termId,
+                  data: new TextDecoder().decode(bytes),
+                });
                 emit("term://data", { termId: args.termId, data: b64(bytes) });
                 return null;
               }
@@ -1000,7 +1038,7 @@
                   name: e.name,
                   path: p + "/" + e.name,
                   isDir: !!e.isDir,
-                  isLink: false,
+                  isLink: !!e.isLink,
                   size: e.size || 0,
                   modified: now - 3600,
                 }));
@@ -1178,9 +1216,11 @@
         };
       })();
 
-      // 自动打开第一个会话，方便截图/预览
+      // 自动打开第一个会话，方便截图/预览；自动化测试可加 ?noauto=1 关闭
       window.addEventListener("load", () => {
+        if (new URLSearchParams(location.search).get("noauto") === "1") return;
         setTimeout(() => {
+          if (document.querySelector(".tabbar .tab")) return;
           const items = [...document.querySelectorAll(".session-item")];
           const target = items.find((el) => el.textContent.includes("生产环境 Web-01"));
           (target || items[0])?.click();

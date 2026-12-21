@@ -1,6 +1,22 @@
+import { useState, type MouseEvent } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import pkg from "../../package.json";
+import { api, errText } from "../lib/api";
 import { Modal } from "./Modal";
-import { IconInfo } from "./Icons";
+import { IconGithub, IconGitee, IconInfo } from "./Icons";
+
+const DOWNLOAD_LINKS = [
+  {
+    name: "Gitee 下载",
+    url: "https://gitee.com/zhao_yunmeng/ac-shell/releases",
+    icon: <IconGitee size={17} />,
+  },
+  {
+    name: "GitHub 下载",
+    url: "https://github.com/1050298332/AcShell/releases",
+    icon: <IconGithub size={17} />,
+  },
+];
 
 function platformLabel(): string {
   const ua = navigator.userAgent || "";
@@ -12,8 +28,17 @@ function platformLabel(): string {
 
 /** 关于 AcShell：项目简介、版本号、支持能力与技术栈信息。 */
 export function AboutDialog({ onClose }: { onClose: () => void }) {
-  const version = pkg.version || "0.1.4";
+  const version = pkg.version || "0.1.5";
   const platform = platformLabel();
+  const [linkError, setLinkError] = useState("");
+
+  const openDownload = (e: MouseEvent<HTMLAnchorElement>, url: string) => {
+    // 浏览器预览直接走原生链接；桌面端交给系统默认浏览器打开。
+    if (!isTauri()) return;
+    e.preventDefault();
+    setLinkError("");
+    api.openUrl(url).catch((err) => setLinkError(errText(err)));
+  };
 
   return (
     <Modal
@@ -98,6 +123,28 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
         <div className="about-card">
           <div className="about-card-label">运行平台</div>
           <div className="about-card-value">{platform}</div>
+        </div>
+        <div className="about-card about-card-wide">
+          <div className="about-download-row">
+            <div className="about-card-label">下载地址</div>
+            <div className="about-links">
+              {DOWNLOAD_LINKS.map((link) => (
+                <a
+                  key={link.name}
+                  className="about-link"
+                  href={link.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={link.name}
+                  aria-label={link.name}
+                  onClick={(e) => openDownload(e, link.url)}
+                >
+                  {link.icon}
+                </a>
+              ))}
+            </div>
+          </div>
+          {linkError && <div className="about-link-error">{linkError}</div>}
         </div>
         <div className="about-card about-card-wide">
           <div className="about-card-label">界面与文档</div>

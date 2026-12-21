@@ -130,3 +130,33 @@ export function setUiFontScale(region: UiFontRegion, scale: number): number {
 export function resetUiFontScale(region: UiFontRegion): number {
   return setUiFontScale(region, UI_SCALE_DEFAULT);
 }
+
+/* ---------------- 管理器停靠与显示方式（连接列表 / 文件管理） ---------------- */
+
+export type ManagerId = "sessions" | "files";
+export type ManagerSide = "left" | "right";
+export type ManagerMode = "pinned" | "auto";
+
+export interface ManagerPlacement {
+  side: ManagerSide;
+  mode: ManagerMode;
+}
+
+export interface ManagerLayout {
+  sessions: ManagerPlacement;
+  files: ManagerPlacement;
+}
+
+export const DEFAULT_MANAGER_LAYOUT: ManagerLayout = {
+  sessions: { side: "left", mode: "pinned" },
+  files: { side: "left", mode: "pinned" },
+};
+
+export function isDefaultManagerLayout(layout: ManagerLayout): boolean {
+  return (
+    layout.sessions.side === DEFAULT_MANAGER_LAYOUT.sessions.side &&
+    layout.sessions.mode === DEFAULT_MANAGER_LAYOUT.sessions.mode &&
+    layout.files.side === DEFAULT_MANAGER_LAYOUT.files.side &&
+    layout.files.mode === DEFAULT_MANAGER_LAYOUT.files.mode
+  );
+}

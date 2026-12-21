@@ -42,6 +42,13 @@ export interface ForwardInfo {
   error?: string | null;
 }
 
+/** 会话合并导入结果 */
+export interface SessionImportResult {
+  sessions: Session[];
+  imported: number;
+  skipped: number;
+}
+
 export interface FileEntry {
   name: string;
   path: string;
