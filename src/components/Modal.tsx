@@ -57,6 +57,11 @@ export function Modal({
 
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      // 嵌套弹窗时只由最上层弹窗处理 Esc / Tab 焦点循环
+      const masks = document.querySelectorAll(".modal-mask");
+      if (masks.length > 0 && masks[masks.length - 1] !== dialog.closest(".modal-mask")) {
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

@@ -216,3 +216,64 @@ export function emptySession(): Session {
     order: 0,
   };
 }
+
+/* ---------------- JAR 浏览、配置编辑与反编译 ---------------- */
+
+export type JarEntryKind = "class" | "yaml" | "text" | "nestedJar" | "binary";
+
+export interface JarEntryInfo {
+  path: string;
+  name: string;
+  size: number;
+  compressedSize: number;
+  kind: JarEntryKind;
+  editable: boolean;
+  decompilable: boolean;
+  note?: string | null;
+}
+
+export interface JarInfo {
+  path: string;
+  name: string;
+  size: number;
+  modified: number;
+  entries: JarEntryInfo[];
+  springBoot: boolean;
+  signed: boolean;
+  nestedJars: number;
+  warnings: string[];
+}
+
+export interface JarText {
+  path: string;
+  entry: string;
+  content: string;
+  size: number;
+  bom: boolean;
+  lineEnding: "lf" | "crlf";
+  editable: boolean;
+  kind: JarEntryKind;
+}
+
+export interface JarSaveOptions {
+  backupEnabled: boolean;
+  backupTemplate: string;
+}
+
+export interface JarSaveResult {
+  path: string;
+  entry: string;
+  size: number;
+  modified: number;
+  backupPath?: string | null;
+  signed: boolean;
+}
+
+export interface JarDecompileResult {
+  path: string;
+  entry: string;
+  className: string;
+  source: string;
+  cached: boolean;
+  decompiler: string;
+}

@@ -1,6 +1,6 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { Modal } from "./Modal";
-import { IconKey, IconMonitor, IconPalette, IconSettings, IconTerminal } from "./Icons";
+import { IconArchive, IconKey, IconMonitor, IconPalette, IconSettings, IconShield, IconTerminal } from "./Icons";
 import {
   DEFAULT_THEME,
   getThemePalette,
@@ -13,9 +13,24 @@ import {
   type ThemePalette,
 } from "../lib/theme";
 import {
+  DEFAULT_COMMAND_RISK_COMMANDS,
+  getCommandRiskSettings,
+  getJarBackupSettings,
   getTermFontScale,
   getTermTimestamps,
+  isDefaultCommandRiskSettings,
+  isDefaultJarBackupSettings,
   isDefaultManagerLayout,
+  JAR_BACKUP_TEMPLATE_DEFAULT,
+  renderJarBackupName,
+  resetCommandRiskSettings,
+  resetJarBackupSettings,
+  setCommandRiskSettings,
+  setJarBackupSettings,
+  validateCommandRiskName,
+  validateJarBackupTemplate,
+  type CommandRiskSettings,
+  type JarBackupSettings,
   resetTermFontScale,
   setTermFontScale,
   setTermTimestamps,
@@ -39,7 +54,7 @@ import {
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const ZOOM_KEYS = IS_MAC ? "⌘ + = / - / 0" : "Ctrl + = / - / 0";
 
-type SettingsSection = "appearance" | "theme" | "terminal" | "shortcuts";
+type SettingsSection = "appearance" | "theme" | "terminal" | "security" | "jar" | "shortcuts";
 
 interface ThemeField {
   key: ThemeColorKey;
@@ -246,7 +261,80 @@ export function SettingsDialog({
   const [termScale, setTermScale] = useState(getTermFontScale);
   const [stampsOn, setStampsOn] = useState(getTermTimestamps);
   const [theme, setTheme] = useState<ThemePalette>(() => getThemePalette());
+  const [jarBackup, setJarBackupState] = useState<JarBackupSettings>(() => getJarBackupSettings());
+  const [jarTemplateDraft, setJarTemplateDraft] = useState(
+    () => getJarBackupSettings().template,
+  );
+  const [riskSettings, setRiskSettings] = useState<CommandRiskSettings>(
+    () => getCommandRiskSettings(),
+  );
+  const [riskInput, setRiskInput] = useState("");
+  const [riskError, setRiskError] = useState<string | null>(null);
+  const riskCommandsDefault =
+    riskSettings.commands.length === DEFAULT_COMMAND_RISK_COMMANDS.length &&
+    riskSettings.commands.every((c, i) => c === DEFAULT_COMMAND_RISK_COMMANDS[i]);
   const activeThemePreset = themePresetIdFor(theme);
+  const jarTemplateError = validateJarBackupTemplate(jarTemplateDraft);
+  const jarTemplateValid = !jarTemplateError;
+  const jarPreviewName = jarTemplateValid
+    ? renderJarBackupName(jarTemplateDraft, "app.jar")
+    : "";
+  const jarPreviewConflict =
+    jarTemplateValid && !jarTemplateDraft.includes("{seq}")
+      ? `${renderJarBackupName(jarTemplateDraft, "app.jar")}.1`
+      : "";
+
+  const changeJarBackupEnabled = (enabled: boolean) => {
+    const next = setJarBackupSettings({ enabled });
+    setJarBackupState(next);
+  };
+
+  const changeJarTemplate = (value: string) => {
+    setJarTemplateDraft(value);
+    if (!validateJarBackupTemplate(value)) {
+      const next = setJarBackupSettings({ template: value });
+      setJarBackupState(next);
+    }
+  };
+
+  const resetJarTemplate = () => {
+    setJarTemplateDraft(JAR_BACKUP_TEMPLATE_DEFAULT);
+    const next = setJarBackupSettings({ template: JAR_BACKUP_TEMPLATE_DEFAULT });
+    setJarBackupState(next);
+  };
+
+  const changeRiskEnabled = (enabled: boolean) => {
+    setRiskSettings(setCommandRiskSettings({ enabled }));
+  };
+
+  const addRiskCommand = () => {
+    const error = validateCommandRiskName(riskInput, riskSettings.commands);
+    if (error) {
+      setRiskError(error);
+      return;
+    }
+    const next = setCommandRiskSettings({
+      commands: [...riskSettings.commands, riskInput],
+    });
+    setRiskSettings(next);
+    setRiskInput("");
+    setRiskError(null);
+  };
+
+  const removeRiskCommand = (command: string) => {
+    const next = setCommandRiskSettings({
+      commands: riskSettings.commands.filter((c) => c !== command),
+    });
+    setRiskSettings(next);
+    setRiskError(null);
+  };
+
+  const resetRiskCommands = () => {
+    const next = resetCommandRiskSettings();
+    setRiskSettings(next);
+    setRiskInput("");
+    setRiskError(null);
+  };
 
   useEffect(() => {
     const onFont = (ev: Event) => setTermScale((ev as CustomEvent<number>).detail);
@@ -291,6 +379,12 @@ export function SettingsDialog({
     resetUiScale("files");
     onTabLayoutChange("scroll");
     onManagerLayoutReset();
+    const nextJar = resetJarBackupSettings();
+    setJarBackupState(nextJar);
+    setJarTemplateDraft(nextJar.template);
+    setRiskSettings(resetCommandRiskSettings());
+    setRiskInput("");
+    setRiskError(null);
   };
 
   const isDefault =
@@ -300,7 +394,10 @@ export function SettingsDialog({
     uiScales.sidebar === UI_SCALE_DEFAULT &&
     uiScales.files === UI_SCALE_DEFAULT &&
     tabLayout === "scroll" &&
-    isDefaultManagerLayout(managerLayout);
+    isDefaultManagerLayout(managerLayout) &&
+    isDefaultJarBackupSettings(jarBackup) &&
+    jarTemplateDraft === jarBackup.template &&
+    isDefaultCommandRiskSettings(riskSettings);
 
   const renderManagerRow = (id: ManagerId, label: string, hint: string) => {
     const placement = managerLayout[id];
@@ -408,7 +505,7 @@ export function SettingsDialog({
   return (
     <Modal
       title="设置"
-      subtitle="按功能分类管理终端、界面、主题与快捷键"
+      subtitle="按功能分类管理终端、安全确认、界面、主题与快捷键"
       icon={<IconSettings size={16} />}
       wide
       className="settings-modal"
@@ -449,6 +546,22 @@ export function SettingsDialog({
           >
             <IconTerminal size={14} />
             <span>终端</span>
+          </button>
+          <button
+            type="button"
+            className={section === "security" ? "on" : ""}
+            onClick={() => setSection("security")}
+          >
+            <IconShield size={14} />
+            <span>安全确认</span>
+          </button>
+          <button
+            type="button"
+            className={section === "jar" ? "on" : ""}
+            onClick={() => setSection("jar")}
+          >
+            <IconArchive size={14} />
+            <span>JAR 备份</span>
           </button>
           <button
             type="button"
@@ -507,7 +620,7 @@ export function SettingsDialog({
               <div className="settings-section">
                 <div className="settings-section-title">管理器停靠</div>
                 <div className="settings-section-desc">
-                  连接列表与文件管理可独立固定在左侧或右侧，或设为自动隐藏；自动隐藏后鼠标移入或点击边缘标签即可展开。
+                  连接列表与文件管理可独立固定在左侧或右侧，或设为自动隐藏；自动隐藏后点击边缘标签展开，再次点击收起。
                 </div>
                 <div className="settings-card">
                   {renderManagerRow("sessions", "连接列表", "会话列表、分组与导入导出")}
@@ -680,6 +793,193 @@ export function SettingsDialog({
                 </div>
               </div>
             </div>
+          )}
+
+          {section === "security" && (
+            <>
+              <div className="settings-section">
+                <div className="settings-section-title">高风险命令二次确认</div>
+                <div className="settings-section-desc">
+                  在终端回车执行前识别高风险命令并弹出确认，确认后才会发送到终端；关闭后不再拦截。
+                </div>
+                <div className="settings-card">
+                  <div className="settings-row">
+                    <label className="remember-row settings-check">
+                      <input
+                        type="checkbox"
+                        checked={riskSettings.enabled}
+                        onChange={(e) => changeRiskEnabled(e.target.checked)}
+                      />
+                      <span>
+                        启用高风险命令二次确认
+                        <em>
+                          内置规则已覆盖递归删除、根目录 / 敏感路径、磁盘格式化、关机重启、权限 / 所有者修改、进程终止、数据库破坏性语句、Git 强制操作等
+                        </em>
+                      </span>
+                    </label>
+                  </div>
+                  <div className="settings-row risk-cmd-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">额外需要确认的命令</div>
+                      <div className="settings-row-hint">
+                        列表中的命令无论带什么参数，回车前都会弹出确认；只填写命令名，无需参数。
+                      </div>
+                    </div>
+                    <div className="risk-cmd-editor">
+                      <div className="risk-cmd-list">
+                        {riskSettings.commands.map((cmd) => (
+                          <span className="risk-cmd-chip" key={cmd}>
+                            <code>{cmd}</code>
+                            <button
+                              type="button"
+                              className="risk-cmd-remove"
+                              onClick={() => removeRiskCommand(cmd)}
+                              title={`移除 ${cmd}`}
+                              aria-label={`移除 ${cmd}`}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                        {riskSettings.commands.length === 0 && (
+                          <span className="risk-cmd-empty">列表为空，仅使用内置规则</span>
+                        )}
+                      </div>
+                      <div className="risk-cmd-add">
+                        <input
+                          type="text"
+                          className={`jar-template-input${riskError ? " invalid" : ""}`}
+                          value={riskInput}
+                          spellCheck={false}
+                          placeholder="输入命令名，如 rm、sh、bash"
+                          aria-invalid={!!riskError}
+                          aria-label="添加需要确认的命令"
+                          onChange={(e) => {
+                            setRiskInput(e.target.value);
+                            if (riskError) setRiskError(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              addRiskCommand();
+                            }
+                          }}
+                        />
+                        <button type="button" className="btn sm" onClick={addRiskCommand}>
+                          添加
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={resetRiskCommands}
+                          disabled={riskCommandsDefault}
+                        >
+                          恢复默认列表
+                        </button>
+                      </div>
+                      {riskError && <div className="jar-template-error">{riskError}</div>}
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div className="settings-section">
+                <div className="settings-section-title">默认列表与说明</div>
+                <div className="settings-card jar-backup-notes">
+                  <div className="jar-backup-note-row">
+                    默认额外确认：<code>rm</code>、<code>shred</code>、<code>dd</code>、<code>mkfs</code>、<code>shutdown</code>、<code>reboot</code>、<code>poweroff</code>、<code>halt</code>、<code>sh</code>、<code>bash</code>。
+                  </div>
+                  <div className="jar-backup-note-row">
+                    移除某个命令后，若命令仍命中内置危险规则（如 <code>rm -rf</code>、<code>dd of=/dev/...</code>、<code>shutdown</code>），仍会弹出确认。
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+
+          {section === "jar" && (
+            <>
+              <div className="settings-section">
+                <div className="settings-section-title">保存前自动备份</div>
+                <div className="settings-section-desc">
+                  在 JAR 工作区保存 yml / yaml 配置时，覆盖原 JAR 前会在同目录生成备份，避免误改无法恢复。
+                </div>
+                <div className="settings-card">
+                  <div className="settings-row">
+                    <label className="remember-row settings-check">
+                      <input
+                        type="checkbox"
+                        checked={jarBackup.enabled}
+                        onChange={(e) => changeJarBackupEnabled(e.target.checked)}
+                      />
+                      <span>
+                        覆盖保存前生成备份
+                        <em>默认开启；关闭后将直接覆盖原 JAR，不生成备份文件</em>
+                      </span>
+                    </label>
+                  </div>
+                  <div className="settings-row jar-backup-template-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">备份命名模板</div>
+                      <div className="settings-row-hint">
+                        可用变量：<code>{"{name}"}</code> 原文件名、<code>{"{date}"}</code>{" "}
+                        年月日（YYYYMMDD）、<code>{"{time}"}</code> 时分秒、
+                        <code>{"{datetime}"}</code> 日期时间、<code>{"{seq}"}</code>{" "}
+                        序号（从 1 开始）。模板未包含 <code>{"{seq}"}</code>{" "}
+                        时，重名会自动追加 <code>.1</code>、<code>.2</code>…
+                      </div>
+                    </div>
+                    <div className="jar-template-editor">
+                      <input
+                        type="text"
+                        className={`jar-template-input${jarTemplateError ? " invalid" : ""}`}
+                        value={jarTemplateDraft}
+                        spellCheck={false}
+                        aria-invalid={!!jarTemplateError}
+                        aria-label="备份命名模板"
+                        onChange={(e) => changeJarTemplate(e.target.value)}
+                        onBlur={() => {
+                          if (!jarTemplateError) setJarTemplateDraft(jarTemplateDraft.trim());
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={resetJarTemplate}
+                        disabled={jarTemplateDraft === JAR_BACKUP_TEMPLATE_DEFAULT}
+                      >
+                        恢复默认
+                      </button>
+                    </div>
+                    {jarTemplateError ? (
+                      <div className="jar-template-error">{jarTemplateError}</div>
+                    ) : (
+                      <div className="jar-template-preview">
+                        预览：<code>{jarPreviewName}</code>
+                        {jarPreviewConflict && (
+                          <>
+                            {" "}
+                            · 重名时：<code>{jarPreviewConflict}</code>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="settings-section">
+                <div className="settings-section-title">默认规则</div>
+                <div className="settings-card jar-backup-notes">
+                  <div className="jar-backup-note-row">
+                    默认模板为 <code>{"{name}.bak.{date}"}</code>，例如首次备份{" "}
+                    <code>app.jar.bak.20261221</code>，同日再次保存依次为{" "}
+                    <code>app.jar.bak.20261221.1</code>、<code>.2</code>…
+                  </div>
+                  <div className="jar-backup-note-row">
+                    备份保存在原 JAR 同目录，不会覆盖已有文件；修改已签名 JAR 后签名将失效。
+                  </div>
+                </div>
+              </div>
+            </>
           )}
 
           {section === "shortcuts" && (

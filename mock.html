@@ -121,6 +121,7 @@
           ],
           "/home/deploy/app": [
             { name: "src", isDir: true, size: 4096 },
+            { name: "demo-app.jar", size: 4823040 },
             { name: "package.json", size: 812 },
             { name: "server.js", size: 6240 },
           ],
@@ -178,6 +179,7 @@
           ],
           "/Users/mock/projects/acshell": [
             { name: "src", isDir: true, size: 0 },
+            { name: "demo-app.jar", size: 4823040 },
             { name: "package.json", size: 1280 },
             { name: "README.md", size: 6420 },
           ],
@@ -193,7 +195,7 @@
           "/Users/mock/notes.md": "# 本周待办\n\n- 完成文件右键快捷操作\n- 验证 SFTP 压缩 / 解压\n- 更新 README\n",
           "/Users/mock/Desktop/todo.txt": "1. 备份数据库\n2. 检查日志\n3. 发布新版本\n",
           "/Users/mock/Documents/product-plan.md": "# 产品规划\n\n## 目标\n打造国产化多协议终端工作台。\n",
-          "/Users/mock/projects/acshell/package.json": "{\n  \"name\": \"acshell\",\n  \"version\": \"0.1.5\",\n  \"private\": true\n}\n",
+          "/Users/mock/projects/acshell/package.json": "{\n  \"name\": \"acshell\",\n  \"version\": \"0.2.0\",\n  \"private\": true\n}\n",
           "/Users/mock/projects/acshell/README.md": "# AcShell · 艾壳终端\n\nSSH / VNC / RDP / 本机终端 / SFTP / 本机文件。\n",
           "/Users/mock/projects/acshell/src/main.tsx": "import React from \"react\";\nimport { createRoot } from \"react-dom/client\";\n\ncreateRoot(document.getElementById(\"root\")!).render(<App />);\n",
         };
@@ -210,6 +212,55 @@
           "/home/deploy/logs/error.log": "",
           "/home/deploy/.ssh/authorized_keys": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAImockkey deploy@laptop\n",
         };
+
+        // ---- JAR 工作区预览数据 ----
+        const MOCK_JAR_PATH = "/Users/mock/projects/acshell/demo-app.jar";
+        const MOCK_JAR_TEXT = {
+          "BOOT-INF/classes/application.yml":
+            "server:\n  port: 8080\n\nspring:\n  application:\n    name: demo-app\n  datasource:\n    url: jdbc:mysql://127.0.0.1:3306/demo\n    username: root\n    password: change-me\n",
+          "BOOT-INF/classes/application-dev.yaml":
+            "logging:\n  level:\n    root: debug\n",
+          "BOOT-INF/classes/application.properties":
+            "server.port=8080\nspring.application.name=demo-app\n",
+          "META-INF/MANIFEST.MF":
+            "Manifest-Version: 1.0\r\nMain-Class: org.springframework.boot.loader.launch.JarLauncher\r\nStart-Class: demo.HelloApplication\r\n\r\n",
+        };
+        const MOCK_JAR_CLASSES = {
+          "BOOT-INF/classes/demo/Hello.class": {
+            className: "demo.Hello",
+            source:
+              'package demo;\n\npublic class Hello {\n    public static void main(String[] args) {\n        System.out.println("Hello, AcShell!");\n    }\n}\n',
+          },
+          "BOOT-INF/classes/demo/HelloService.class": {
+            className: "demo.HelloService",
+            source:
+              'package demo;\n\npublic class HelloService {\n    public String greet(String name) {\n        return "Hello, " + name + "!";\n    }\n}\n',
+          },
+          "BOOT-INF/classes/demo/HelloApplication.class": {
+            className: "demo.HelloApplication",
+            source:
+              'package demo;\n\npublic class HelloApplication {\n    public static void main(String[] args) {\n        new HelloService().greet("AcShell");\n    }\n}\n',
+          },
+        };
+        const MOCK_JAR_ENTRIES = [
+          { path: "BOOT-INF/classes/application.yml", name: "application.yml", size: 148, compressedSize: 96, kind: "yaml", editable: true, decompilable: false, note: "可编辑" },
+          { path: "BOOT-INF/classes/application-dev.yaml", name: "application-dev.yaml", size: 38, compressedSize: 34, kind: "yaml", editable: true, decompilable: false, note: "可编辑" },
+          { path: "BOOT-INF/classes/application.properties", name: "application.properties", size: 62, compressedSize: 48, kind: "text", editable: false, decompilable: false, note: "只读预览" },
+          { path: "BOOT-INF/classes/demo/Hello.class", name: "Hello.class", size: 1023, compressedSize: 612, kind: "class", editable: false, decompilable: true, note: null },
+          { path: "BOOT-INF/classes/demo/HelloService.class", name: "HelloService.class", size: 968, compressedSize: 574, kind: "class", editable: false, decompilable: true, note: null },
+          { path: "BOOT-INF/classes/demo/HelloApplication.class", name: "HelloApplication.class", size: 1102, compressedSize: 654, kind: "class", editable: false, decompilable: true, note: null },
+          { path: "BOOT-INF/classes/static/logo.png", name: "logo.png", size: 20480, compressedSize: 19832, kind: "binary", editable: false, decompilable: false, note: "二进制文件，无法预览" },
+          { path: "BOOT-INF/lib/spring-core-6.1.0.jar", name: "spring-core-6.1.0.jar", size: 1843200, compressedSize: 1843200, kind: "nestedJar", editable: false, decompilable: false, note: "暂不支持浏览嵌套 JAR" },
+          { path: "BOOT-INF/lib/spring-web-6.1.0.jar", name: "spring-web-6.1.0.jar", size: 1638400, compressedSize: 1638400, kind: "nestedJar", editable: false, decompilable: false, note: "暂不支持浏览嵌套 JAR" },
+          { path: "META-INF/MANIFEST.MF", name: "MANIFEST.MF", size: 128, compressedSize: 102, kind: "text", editable: false, decompilable: false, note: "只读预览" },
+        ];
+        const MOCK_JAR = {
+          path: MOCK_JAR_PATH,
+          size: 18432000,
+          modified: Math.floor(Date.now() / 1000) - 3600,
+          saves: [],
+        };
+        window.__mockJar = { path: MOCK_JAR_PATH, texts: MOCK_JAR_TEXT, classes: MOCK_JAR_CLASSES, entries: MOCK_JAR_ENTRIES, state: MOCK_JAR };
 
         // ---- 预览用的内存文件系统小工具（真实后端由 Rust 实现） ----
         const tParent = (raw) => {
@@ -1198,6 +1249,117 @@
               }
               case "local_extract":
                 return tExtract(LOCAL_FS, args.archive, args.dest || null);
+              case "jar_open": {
+                const rawPath = String(args.path || "").trim();
+                if (!/\.jar$/i.test(rawPath)) {
+                  throw new Error(`无法作为 JAR 打开（${rawPath}）：invalid Zip archive`);
+                }
+                const signed = Boolean(window.__mockJarSigned);
+                const name = rawPath.split(/[\\/]/).pop() || "demo-app.jar";
+                const entries = MOCK_JAR_ENTRIES.map((e) => ({ ...e }));
+                if (signed) {
+                  entries.push({ path: "META-INF/MOCK.SF", name: "MOCK.SF", size: 320, compressedSize: 210, kind: "binary", editable: false, decompilable: false, note: "二进制文件，无法预览" });
+                }
+                const warnings = [];
+                if (signed) warnings.push("该 JAR 带有数字签名，修改并保存后签名将失效");
+                warnings.push("包含 2 个嵌套 JAR，暂不支持浏览或反编译");
+                return {
+                  path: rawPath,
+                  name,
+                  size: MOCK_JAR.size,
+                  modified: MOCK_JAR.modified,
+                  entries,
+                  springBoot: true,
+                  signed,
+                  nestedJars: 2,
+                  warnings,
+                };
+              }
+              case "jar_read_entry": {
+                const entry = String(args.entry || "");
+                if (!(entry in MOCK_JAR_TEXT)) {
+                  throw new Error(`JAR 中不存在条目：${entry}`);
+                }
+                const kind = entry.endsWith(".yml") || entry.endsWith(".yaml") ? "yaml" : "text";
+                const content = MOCK_JAR_TEXT[entry];
+                return {
+                  path: args.path,
+                  entry,
+                  content,
+                  size: new TextEncoder().encode(content).length,
+                  bom: false,
+                  lineEnding: content.includes("\r\n") ? "crlf" : "lf",
+                  editable: kind === "yaml",
+                  kind,
+                };
+              }
+              case "jar_save_entry": {
+                const entry = String(args.entry || "");
+                if (!(entry in MOCK_JAR_TEXT)) {
+                  throw new Error(`JAR 中不存在条目：${entry}`);
+                }
+                if (!entry.endsWith(".yml") && !entry.endsWith(".yaml")) {
+                  throw new Error("仅支持保存 JAR 内的 .yml / .yaml 配置文件");
+                }
+                const options = args.options || {};
+                const content = String(args.content ?? "");
+                MOCK_JAR_TEXT[entry] = content;
+                let backupPath = null;
+                if (options.backupEnabled !== false) {
+                  const template = String(options.backupTemplate || "{name}.bak.{date}");
+                  const jarPath = String(args.path || "");
+                  const dir = jarPath.includes("/") ? jarPath.slice(0, jarPath.lastIndexOf("/")) : ".";
+                  const baseName = jarPath.slice(jarPath.lastIndexOf("/") + 1);
+                  const now = new Date();
+                  const p2 = (n) => String(n).padStart(2, "0");
+                  const day = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}`;
+                  const time = `${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}`;
+                  let seq = 1;
+                  while (seq < 10000) {
+                    let rendered = template
+                      .trim()
+                      .replaceAll("{name}", baseName)
+                      .replaceAll("{date}", day)
+                      .replaceAll("{time}", time)
+                      .replaceAll("{datetime}", `${day}-${time}`)
+                      .replaceAll("{seq}", String(seq));
+                    if (!template.includes("{seq}") && seq > 1) rendered = `${rendered}.${seq - 1}`;
+                    const candidate = `${dir}/${rendered}`;
+                    if (!MOCK_JAR.saves.some((s) => s.path === candidate)) {
+                      backupPath = candidate;
+                      break;
+                    }
+                    seq++;
+                  }
+                  MOCK_JAR.saves.push({ entry, path: backupPath, content });
+                }
+                MOCK_JAR.modified = Math.floor(Date.now() / 1000);
+                return {
+                  path: args.path,
+                  entry,
+                  size: new TextEncoder().encode(content).length,
+                  modified: MOCK_JAR.modified,
+                  backupPath,
+                  signed: Boolean(window.__mockJarSigned),
+                };
+              }
+              case "jar_decompile_class": {
+                const entry = String(args.entry || "");
+                const hit = MOCK_JAR_CLASSES[entry];
+                if (!hit) throw new Error(`反编译失败：找不到类 ${entry}`);
+                return {
+                  path: args.path,
+                  entry,
+                  className: hit.className,
+                  source: hit.source,
+                  cached: false,
+                  decompiler: "Vineflower 1.12.0",
+                };
+              }
+              case "jar_export_text": {
+                window.__mockJarExported = { path: args.path, content: args.content };
+                return null;
+              }
               case "plugin:clipboard-manager|write_text":
                 window.__mockClipboard = String(args.text ?? "");
                 return null;

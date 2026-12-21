@@ -78,6 +78,7 @@ export function LocalFilesPanel({
   subtitle,
   onToast,
   onClose,
+  onOpenJar,
   managerMode = "pinned",
   onManagerDragStart,
   fontScale = 1,
@@ -87,6 +88,7 @@ export function LocalFilesPanel({
   subtitle?: string;
   onToast: (text: string, tone?: "info" | "ok" | "error") => void;
   onClose: () => void;
+  onOpenJar?: (localPath: string) => void;
   managerMode?: "pinned" | "auto";
   onManagerDragStart?: (ev: ReactPointerEvent) => void;
   fontScale?: number;
@@ -724,6 +726,15 @@ export function LocalFilesPanel({
                           icon: <IconEdit size={13} />,
                           onSelect: () => setEditor(e),
                         },
+                        ...(onOpenJar && /\.jar$/i.test(e.name)
+                          ? [
+                              {
+                                label: "反编译 / 打开 JAR",
+                                icon: <IconArchive size={13} />,
+                                onSelect: () => onOpenJar(e.path),
+                              },
+                            ]
+                          : []),
                         {
                           label: "另存为…",
                           icon: <IconDownload size={13} />,

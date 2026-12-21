@@ -1,4 +1,3 @@
-import { useState } from "react";
 import type { CommandRiskResult } from "../lib/commandRisk";
 import { Modal } from "./Modal";
 import { IconAlertTriangle } from "./Icons";
@@ -16,7 +15,6 @@ export function CommandRiskDialog({
   onConfirm: () => void;
   onClose: () => void;
 }) {
-  const [ack, setAck] = useState(false);
   const levelLabel = risk.level === "high" ? "严重风险" : "较高风险";
 
   return (
@@ -38,11 +36,10 @@ export function CommandRiskDialog({
           <button
             type="button"
             className="btn danger"
-            disabled={!ack}
-            title={ack ? "确认执行这条高风险命令" : "请先勾选已阅读风险提示"}
+            title="确认执行这条高风险命令"
             onClick={onConfirm}
           >
-            仍然执行
+            确认执行
           </button>
         </>
       }
@@ -75,17 +72,6 @@ export function CommandRiskDialog({
             </div>
           ))}
         </div>
-
-        <label className="risk-ack">
-          <input
-            type="checkbox"
-            checked={ack}
-            onChange={(e) => setAck(e.target.checked)}
-          />
-          <span>
-            我已阅读以上风险提示并自行确认过命令内容，理解该操作可能造成的影响。
-          </span>
-        </label>
       </div>
     </Modal>
   );

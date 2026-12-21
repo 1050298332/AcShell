@@ -45,5 +45,12 @@ credentials.*
 *.log
 npm-debug.log*
 
+# 内置 JRE / Vineflower 与下载缓存（由 scripts/prepare-jre.mjs 生成）
+src-tauri/.cache/
+src-tauri/resources/jre/*
+!src-tauri/resources/jre/.gitkeep
+src-tauri/resources/vineflower/*
+!src-tauri/resources/vineflower/.gitkeep
+
 # Windows 交叉打包产物
 dist-windows

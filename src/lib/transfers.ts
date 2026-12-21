@@ -17,6 +17,8 @@ export interface TransferItem {
   /** 上传：远端目标目录；下载：本地目标文件/目录 */
   target: string;
   remotePath?: string;
+  /** 加入传输队列的时间 */
+  createdAt?: number;
   startedAt?: number;
   finishedAt?: number;
   cancelRequested?: boolean;
@@ -96,7 +98,7 @@ async function run(item: TransferItem) {
     return;
   }
   item.status = "running";
-  item.startedAt = Date.now();
+  item.startedAt = item.startedAt ?? Date.now();
   notify();
   const status = () => item.status as TransferItem["status"];
   try {
@@ -135,6 +137,7 @@ function pump() {
     const next = items.find((i) => i.status === "queued");
     if (!next) return;
     next.status = "running";
+    next.startedAt = next.startedAt ?? Date.now();
     running++;
     // 等事件桥接就绪再发起调用，避免错过进度事件
     ensureBridge()
@@ -168,6 +171,7 @@ function addItem(
     total: 0,
     source,
     target,
+    createdAt: Date.now(),
   };
   items = [...items, item];
   notify();

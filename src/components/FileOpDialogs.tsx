@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { FileEntry } from "../types";
 import { deleteRisk } from "../lib/fileRisk";
 import { Modal } from "./Modal";
@@ -255,15 +255,80 @@ export function UploadConflictDialog({
 }) {
   const rest = Math.max(0, total - conflicts.length);
   const shown = conflicts.slice(0, 14);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
+
   return (
-    <Modal
-      wide
-      title="上传重名确认"
-      subtitle={`远端目录已有 ${conflicts.length} 项同名项目`}
-      icon={riskIcon()}
-      onClose={onClose}
-      footer={
-        <>
+    <div
+      className="file-op-inline-mask"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="file-op-inline"
+        role="dialog"
+        aria-modal="true"
+        aria-label="上传重名确认"
+      >
+        <div className="file-op-inline-head">
+          <span className="risk-head-icon">
+            <IconAlertTriangle size={16} />
+          </span>
+          <div className="file-op-inline-head-text">
+            <strong>上传重名确认</strong>
+            <span>远端目录已有 {conflicts.length} 项同名项目</span>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            title="关闭（Esc）"
+            aria-label="关闭"
+          >
+            ✕
+          </button>
+        </div>
+        <div className="file-op-inline-body">
+          <div className="file-op-dialog">
+            <div className="file-op-target">
+              <IconFolder size={15} />
+              <span className="file-op-badge high">目标目录</span>
+              <code title={dir}>{dir}</code>
+            </div>
+            <div className="file-op-warning high">
+              <div className="file-op-warning-title">
+                <IconAlertTriangle size={14} />
+                <span>以下项目在远端已存在</span>
+              </div>
+              <div className="file-op-chip-list">
+                {shown.map((name) => (
+                  <code key={name}>{name}</code>
+                ))}
+                {conflicts.length > shown.length && (
+                  <span className="file-op-more">等共 {conflicts.length} 项</span>
+                )}
+              </div>
+              <div className="file-op-text">
+                覆盖上传会替换远端同名文件；若远端同名项目是文件夹，会与已有目录合并或覆盖其中的同名文件，
+                无法自动恢复原内容。若想保留远端已有文件，请选择跳过或取消。
+              </div>
+            </div>
+            <div className="file-op-path-note">
+              本次共选择 {total} 项{rest > 0 ? `，其中 ${rest} 项不重名` : "，全部重名"}。
+            </div>
+          </div>
+        </div>
+        <div className="file-op-inline-foot">
           <button type="button" className="btn" onClick={onClose}>
             取消
           </button>
@@ -279,38 +344,9 @@ export function UploadConflictDialog({
           <button type="button" className="btn danger" onClick={onOverwrite}>
             覆盖上传（{total} 项）
           </button>
-        </>
-      }
-    >
-      <div className="file-op-dialog">
-        <div className="file-op-target">
-          <IconFolder size={15} />
-          <span className="file-op-badge high">目标目录</span>
-          <code title={dir}>{dir}</code>
-        </div>
-        <div className="file-op-warning high">
-          <div className="file-op-warning-title">
-            <IconAlertTriangle size={14} />
-            <span>以下项目在远端已存在</span>
-          </div>
-          <div className="file-op-chip-list">
-            {shown.map((name) => (
-              <code key={name}>{name}</code>
-            ))}
-            {conflicts.length > shown.length && (
-              <span className="file-op-more">等共 {conflicts.length} 项</span>
-            )}
-          </div>
-          <div className="file-op-text">
-            覆盖上传会替换远端同名文件；若远端同名项目是文件夹，会与已有目录合并或覆盖其中的同名文件，
-            无法自动恢复原内容。若想保留远端已有文件，请选择跳过或取消。
-          </div>
-        </div>
-        <div className="file-op-path-note">
-          本次共选择 {total} 项{rest > 0 ? `，其中 ${rest} 项不重名` : "，全部重名"}。
         </div>
       </div>
-    </Modal>
+    </div>
   );
 }
 

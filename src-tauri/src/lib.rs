@@ -1,5 +1,6 @@
 mod commands;
 pub mod forward;
+pub mod jar;
 pub mod localfs;
 pub mod model;
 pub mod pty;
@@ -102,6 +103,11 @@ pub fn run() {
             commands::local_move,
             commands::local_compress,
             commands::local_extract,
+            jar::jar_open,
+            jar::jar_read_entry,
+            jar::jar_save_entry,
+            jar::jar_export_text,
+            jar::jar_decompile_class,
         ])
         .run(tauri::generate_context!())
         .expect("AcShell 启动失败");

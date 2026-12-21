@@ -4,6 +4,7 @@ import { sessionSubtitle } from "../lib/format";
 import { beginPointerDrag } from "../lib/pointerDrag";
 import { copyToClipboard, openContextMenu } from "./ContextMenu";
 import {
+  IconArchive,
   IconChevron,
   IconCopy,
   IconDownload,
@@ -105,6 +106,7 @@ export function Sidebar({
   onKnownHosts,
   onAbout,
   onSettings,
+  onOpenJar,
   onToast,
   onCollapse,
   fontScale = 1,
@@ -127,6 +129,7 @@ export function Sidebar({
   onKnownHosts: () => void;
   onAbout: () => void;
   onSettings: () => void;
+  onOpenJar: () => void;
   onToast: (text: string, tone?: "info" | "ok" | "error") => void;
   onCollapse: () => void;
   fontScale?: number;
@@ -599,6 +602,9 @@ export function Sidebar({
       <div className="side-footer">
         <button className="btn" onClick={onSettings} title="设置 · 终端与界面外观">
           <IconSettings size={13} /> 设置
+        </button>
+        <button className="btn" onClick={onOpenJar} title="JAR 工作区 · 反编译类与编辑 YAML 配置">
+          <IconArchive size={13} /> JAR
         </button>
         <button className="btn" onClick={onKnownHosts} title="管理已信任的主机指纹">
           <IconShield size={13} /> 已知主机

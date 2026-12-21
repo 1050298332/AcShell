@@ -160,3 +160,278 @@ export function isDefaultManagerLayout(layout: ManagerLayout): boolean {
     layout.files.mode === DEFAULT_MANAGER_LAYOUT.files.mode
   );
 }
+
+/* ---------------- JAR 配置保存前备份 ---------------- */
+
+export interface JarBackupSettings {
+  /** 覆盖保存 JAR 前是否生成同目录备份（默认开启） */
+  enabled: boolean;
+  /** 备份文件名模板，支持 {name} / {date} / {time} / {datetime} / {seq} */
+  template: string;
+}
+
+export const JAR_BACKUP_KEY = "acshell.jarBackup";
+export const JAR_BACKUP_EVENT = "acshell:jar-backup";
+export const JAR_BACKUP_TEMPLATE_DEFAULT = "{name}.bak.{date}";
+export const JAR_BACKUP_VARS = ["name", "date", "time", "datetime", "seq"] as const;
+
+export const DEFAULT_JAR_BACKUP_SETTINGS: JarBackupSettings = {
+  enabled: true,
+  template: JAR_BACKUP_TEMPLATE_DEFAULT,
+};
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function jarBackupTokens(date: Date): { date: string; time: string; datetime: string } {
+  const day = `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`;
+  const time = `${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`;
+  return { date: day, time, datetime: `${day}-${time}` };
+}
+
+/** 按模板生成备份文件名（不含目录）。 */
+export function renderJarBackupName(
+  template: string,
+  jarName: string,
+  date: Date = new Date(),
+  seq = 1,
+): string {
+  const tokens = jarBackupTokens(date);
+  return template
+    .trim()
+    .replaceAll("{name}", jarName)
+    .replaceAll("{date}", tokens.date)
+    .replaceAll("{time}", tokens.time)
+    .replaceAll("{datetime}", tokens.datetime)
+    .replaceAll("{seq}", String(seq));
+}
+
+/** 校验备份模板；返回 null 表示有效，否则返回中文错误提示。规则与后端保持一致。 */
+export function validateJarBackupTemplate(template: string, jarName = "app.jar"): string | null {
+  const t = template.trim();
+  if (!t) return "备份文件名模板不能为空";
+  if ([...t].length > 180) return "备份文件名模板过长（最多 180 个字符）";
+  if (t.includes("/") || t.includes("\\")) return "备份文件名模板不能包含路径分隔符 / 或 \\";
+  for (const ch of t) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 32 || code === 127 || '<>:"|?*'.includes(ch)) {
+      return `备份文件名模板包含不允许的字符：${ch}`;
+    }
+  }
+  let inVar = false;
+  let varName = "";
+  for (const ch of t) {
+    if (ch === "{") {
+      if (inVar) return "备份文件名模板中的花括号不匹配";
+      inVar = true;
+      varName = "";
+    } else if (ch === "}") {
+      if (!inVar) return "备份文件名模板中的花括号不匹配";
+      if (!(JAR_BACKUP_VARS as readonly string[]).includes(varName)) {
+        return `备份文件名模板包含未知变量：{${varName}}（支持 {name}、{date}、{time}、{datetime}、{seq}）`;
+      }
+      inVar = false;
+    } else if (inVar) {
+      varName += ch;
+    }
+  }
+  if (inVar) return "备份文件名模板中的花括号不匹配";
+  const rendered = renderJarBackupName(t, jarName);
+  if (!rendered || rendered === "." || rendered === "..") return "备份文件名无效";
+  if ([...rendered].length > 240) return "备份文件名过长";
+  if (rendered.endsWith(".") || rendered.endsWith(" ")) return "备份文件名不能以点或空格结尾";
+  if (rendered.toLowerCase() === jarName.toLowerCase()) {
+    return "备份文件名不能与目标 JAR 相同";
+  }
+  return null;
+}
+
+function normalizeJarBackup(value: unknown): JarBackupSettings {
+  const base = { ...DEFAULT_JAR_BACKUP_SETTINGS };
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return base;
+  const record = value as Record<string, unknown>;
+  if (typeof record.enabled === "boolean") base.enabled = record.enabled;
+  if (typeof record.template === "string" && !validateJarBackupTemplate(record.template)) {
+    base.template = record.template.trim();
+  }
+  return base;
+}
+
+export function getJarBackupSettings(): JarBackupSettings {
+  try {
+    const raw = localStorage.getItem(JAR_BACKUP_KEY);
+    if (!raw) return { ...DEFAULT_JAR_BACKUP_SETTINGS };
+    return normalizeJarBackup(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_JAR_BACKUP_SETTINGS };
+  }
+}
+
+export function setJarBackupSettings(patch: Partial<JarBackupSettings>): JarBackupSettings {
+  const current = getJarBackupSettings();
+  const next: JarBackupSettings = {
+    enabled: typeof patch.enabled === "boolean" ? patch.enabled : current.enabled,
+    template:
+      typeof patch.template === "string" && !validateJarBackupTemplate(patch.template)
+        ? patch.template.trim()
+        : current.template,
+  };
+  try {
+    localStorage.setItem(JAR_BACKUP_KEY, JSON.stringify(next));
+  } catch {
+    // 忽略禁用本地存储的情况
+  }
+  window.dispatchEvent(new CustomEvent(JAR_BACKUP_EVENT, { detail: next }));
+  return next;
+}
+
+export function resetJarBackupSettings(): JarBackupSettings {
+  const next = { ...DEFAULT_JAR_BACKUP_SETTINGS };
+  try {
+    localStorage.setItem(JAR_BACKUP_KEY, JSON.stringify(next));
+  } catch {
+    // 忽略禁用本地存储的情况
+  }
+  window.dispatchEvent(new CustomEvent(JAR_BACKUP_EVENT, { detail: next }));
+  return next;
+}
+
+export function isDefaultJarBackupSettings(settings: JarBackupSettings): boolean {
+  return (
+    settings.enabled === DEFAULT_JAR_BACKUP_SETTINGS.enabled &&
+    settings.template === DEFAULT_JAR_BACKUP_SETTINGS.template
+  );
+}
+
+/* ---------------- 高风险命令二次确认 ---------------- */
+
+export interface CommandRiskSettings {
+  /** 是否启用回车前的高风险命令二次确认 */
+  enabled: boolean;
+  /** 除内置危险模式外，额外要求二次确认的命令名 */
+  commands: string[];
+}
+
+export const COMMAND_RISK_KEY = "acshell.commandRisk";
+export const COMMAND_RISK_EVENT = "acshell:command-risk";
+export const DEFAULT_COMMAND_RISK_COMMANDS = [
+  "rm",
+  "shred",
+  "dd",
+  "mkfs",
+  "shutdown",
+  "reboot",
+  "poweroff",
+  "halt",
+  "sh",
+  "bash",
+];
+
+export const DEFAULT_COMMAND_RISK_SETTINGS: CommandRiskSettings = {
+  enabled: true,
+  commands: [...DEFAULT_COMMAND_RISK_COMMANDS],
+};
+
+/** 将用户输入的命令名规范化为小写命令名；无效时返回空字符串。 */
+export function normalizeCommandRiskName(raw: string): string {
+  let s = raw.trim().replace(/^['"]|['"]$/g, "");
+  if (!s) return "";
+  s = s.replace(/\\/g, "/").split("/").pop() || s;
+  s = s.toLowerCase();
+  s = s.replace(/\.(?:exe|com|cmd|bat)$/, "");
+  if (!s || s.length > 64 || !/^[a-z0-9_.-]+$/.test(s)) return "";
+  return s;
+}
+
+/** 校验新增命令名；返回 null 表示有效，否则返回中文错误提示。 */
+export function validateCommandRiskName(raw: string, existing: string[] = []): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return "请输入命令名";
+  if (/\s/.test(trimmed)) return "只填写命令名，不要包含参数或空格";
+  const name = normalizeCommandRiskName(trimmed);
+  if (!name) return "命令名只能包含字母、数字、点、下划线和连字符";
+  if (existing.includes(name)) return `命令「${name}」已在列表中`;
+  return null;
+}
+
+export function normalizeCommandRiskList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [...DEFAULT_COMMAND_RISK_COMMANDS];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const name = normalizeCommandRiskName(item);
+    if (name && !out.includes(name)) out.push(name);
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
+function normalizeCommandRisk(value: unknown): CommandRiskSettings {
+  const base = {
+    enabled: DEFAULT_COMMAND_RISK_SETTINGS.enabled,
+    commands: [...DEFAULT_COMMAND_RISK_SETTINGS.commands],
+  };
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return base;
+  const record = value as Record<string, unknown>;
+  if (typeof record.enabled === "boolean") base.enabled = record.enabled;
+  if (Array.isArray(record.commands)) base.commands = normalizeCommandRiskList(record.commands);
+  return base;
+}
+
+export function getCommandRiskSettings(): CommandRiskSettings {
+  try {
+    const raw = localStorage.getItem(COMMAND_RISK_KEY);
+    if (!raw) return {
+      enabled: DEFAULT_COMMAND_RISK_SETTINGS.enabled,
+      commands: [...DEFAULT_COMMAND_RISK_SETTINGS.commands],
+    };
+    return normalizeCommandRisk(JSON.parse(raw));
+  } catch {
+    return {
+      enabled: DEFAULT_COMMAND_RISK_SETTINGS.enabled,
+      commands: [...DEFAULT_COMMAND_RISK_SETTINGS.commands],
+    };
+  }
+}
+
+export function setCommandRiskSettings(
+  patch: Partial<CommandRiskSettings>,
+): CommandRiskSettings {
+  const current = getCommandRiskSettings();
+  const next: CommandRiskSettings = {
+    enabled: typeof patch.enabled === "boolean" ? patch.enabled : current.enabled,
+    commands: Array.isArray(patch.commands)
+      ? normalizeCommandRiskList(patch.commands)
+      : current.commands,
+  };
+  try {
+    localStorage.setItem(COMMAND_RISK_KEY, JSON.stringify(next));
+  } catch {
+    // 忽略禁用本地存储的情况
+  }
+  window.dispatchEvent(new CustomEvent(COMMAND_RISK_EVENT, { detail: next }));
+  return next;
+}
+
+export function resetCommandRiskSettings(): CommandRiskSettings {
+  const next = {
+    enabled: DEFAULT_COMMAND_RISK_SETTINGS.enabled,
+    commands: [...DEFAULT_COMMAND_RISK_SETTINGS.commands],
+  };
+  try {
+    localStorage.setItem(COMMAND_RISK_KEY, JSON.stringify(next));
+  } catch {
+    // 忽略禁用本地存储的情况
+  }
+  window.dispatchEvent(new CustomEvent(COMMAND_RISK_EVENT, { detail: next }));
+  return next;
+}
+
+export function isDefaultCommandRiskSettings(settings: CommandRiskSettings): boolean {
+  return (
+    settings.enabled === DEFAULT_COMMAND_RISK_SETTINGS.enabled &&
+    settings.commands.length === DEFAULT_COMMAND_RISK_SETTINGS.commands.length &&
+    settings.commands.every((c, i) => c === DEFAULT_COMMAND_RISK_SETTINGS.commands[i])
+  );
+}

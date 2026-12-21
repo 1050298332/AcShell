@@ -445,6 +445,25 @@ export function TerminalPane({
       },
     });
 
+    // 回车执行命令时刷新当前输入行的时间戳：避免提示符出现很久后才发出的命令
+    // 仍显示为最初输入行出现的时间。
+    const markInputExecuted = () => {
+      const b = term.buffer.active;
+      if (b.type === "alternate") return;
+      syncStampTrim();
+      const cur = b.baseY + b.cursorY;
+      if (cur < 0) return;
+      const now = Date.now();
+      let start = cur;
+      while (start > 0) {
+        const line = b.getLine(start);
+        if (!line || !line.isWrapped) break;
+        start--;
+      }
+      for (let l = start; l <= cur; l++) stampMap.set(l + stampTrim, now);
+      scheduleDraw();
+    };
+
     const writeClient = (text: string) => {
       api
         .terminalWrite(tab.id, bytesToB64(new TextEncoder().encode(text)))
@@ -517,7 +536,9 @@ export function TerminalPane({
           lineRef.current = lineRef.current.replace(/\S+\s*$/, "");
           changed = true;
         } else if (ch === "\t") {
-          // 未触发内置提示时 Tab 交给远端 shell 自己的补全
+          // 未触发内置提示时 Tab 交给远端 shell 自己的补全；
+          // 补全内容不会进入 lineRef，继续保留提示框会一直挡住终端，直接隐藏。
+          applyHint(null);
         } else if (ch.charCodeAt(0) < 32) {
           // 其他控制字符不影响当前行跟踪
         } else {
@@ -621,6 +642,7 @@ export function TerminalPane({
           riskActionsRef.current = null;
           setRiskPrompt(null);
           if (pending != null) {
+            if (/[\r\n]/.test(pending)) markInputExecuted();
             trackLine(pending);
             writeClient(pending);
           }
@@ -652,6 +674,7 @@ export function TerminalPane({
         showRiskPrompt(risk, data);
         return;
       }
+      if (/[\r\n]/.test(data)) markInputExecuted();
       trackLine(data);
       writeClient(data);
     });

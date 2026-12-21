@@ -1,6 +1,6 @@
 [package]
 name = "acshell"
-version = "0.1.5"
+version = "0.2.0"
 description = "AcShell · 艾壳终端 —— 国产 SSH / SFTP 终端工作台"
 authors = ["Aclles"]
 license = "MIT"
@@ -44,6 +44,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4"
 flate2 = "1"
 sha2 = "0.11"
+# JAR 备份文件名中的日期 / 时间变量
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 # 文件权限与属主：Unix 下查询用户名 / 组名（UID / GID）
 [target.'cfg(unix)'.dependencies]

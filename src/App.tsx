@@ -28,6 +28,7 @@ import { TabSwitcher } from "./components/TabSwitcher";
 import { KnownHostsDialog } from "./components/KnownHostsDialog";
 import { AboutDialog } from "./components/AboutDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { JarWorkspace } from "./components/JarWorkspace";
 import { ConfirmDialog, PromptDialog } from "./components/Modal";
 import { readClipboard, writeClipboard } from "./lib/clipboard";
 import {
@@ -37,6 +38,7 @@ import {
   type MenuItem,
 } from "./components/ContextMenu";
 import {
+  IconArchive,
   IconBook,
   IconChevron,
   IconClose,
@@ -65,10 +67,14 @@ import { emptySession } from "./types";
 import { sessionSubtitle } from "./lib/format";
 import {
   DEFAULT_MANAGER_LAYOUT,
+  getCommandRiskSettings,
+  getJarBackupSettings,
   getTermFontScale,
   getTermTimestamps,
   getUiFontScale,
   resetTermFontScale,
+  setCommandRiskSettings,
+  setJarBackupSettings,
   resetUiFontScale,
   setTermFontScale,
   setTermTimestamps,
@@ -275,6 +281,8 @@ export default function App() {
   const [showKnownHosts, setShowKnownHosts] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showJar, setShowJar] = useState(false);
+  const [jarInitialPath, setJarInitialPath] = useState<string | null>(null);
   const [showCommands, setShowCommands] = useState(false);
   const [showForwards, setShowForwards] = useState(false);
   const [pendingConfigImport, setPendingConfigImport] = useState<{
@@ -1322,6 +1330,8 @@ export default function App() {
         fileWidth,
         snippets: getSnippets(),
         commandFavorites: getCommandFavorites(),
+        jarBackup: getJarBackupSettings(),
+        commandRisk: getCommandRiskSettings(),
       });
       await api.exportConfig(target, JSON.stringify(payload, null, 2));
       toast(
@@ -1420,6 +1430,16 @@ export default function App() {
       if (settings.commandFavorites) {
         saveCommandFavorites(settings.commandFavorites);
         applied.push("命令收藏");
+      }
+
+      if (settings.jarBackup) {
+        setJarBackupSettings(settings.jarBackup);
+        applied.push("JAR 备份设置");
+      }
+
+      if (settings.commandRisk) {
+        setCommandRiskSettings(settings.commandRisk);
+        applied.push("安全确认设置");
       }
 
       const parts: string[] = [];
@@ -2149,6 +2169,10 @@ export default function App() {
             subtitle="本机文件系统"
             onToast={toast}
             onClose={closeFilesPanel}
+            onOpenJar={(localPath) => {
+              setJarInitialPath(localPath);
+              setShowJar(true);
+            }}
             fontScale={uiScales.files}
             managerMode={filePanelMode}
             onManagerDragStart={(ev) => startManagerPointerDrag(ev, "files")}
@@ -2195,6 +2219,10 @@ export default function App() {
       onKnownHosts={() => setShowKnownHosts(true)}
       onAbout={() => setShowAbout(true)}
       onSettings={() => setShowSettings(true)}
+      onOpenJar={() => {
+        setJarInitialPath(null);
+        setShowJar(true);
+      }}
       onImport={importSshConfig}
       onImportSessions={importSessionsJson}
       onExportSessions={exportSessionsJson}
@@ -2677,6 +2705,15 @@ export default function App() {
                 <button className="btn" onClick={quickLocal}>
                   <IconTerminal size={14} /> 本机终端
                 </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    setJarInitialPath(null);
+                    setShowJar(true);
+                  }}
+                >
+                  <IconArchive size={14} /> 打开 JAR
+                </button>
               </div>
               <p style={{ marginTop: 22, fontSize: 11.5 }}>
                 快捷键 <span className="kbd">{IS_MAC ? "⌘T" : "Ctrl+Shift+T"}</span> 新建 ·{" "}
@@ -2991,6 +3028,8 @@ export default function App() {
           summary.hasLayout ? "布局与面板宽度" : null,
           summary.hasSnippets ? `快捷片段 ${plan.settings.snippets?.length ?? 0} 条` : null,
           summary.hasFavorites ? `命令收藏 ${plan.settings.commandFavorites?.length ?? 0} 条` : null,
+          summary.hasJarBackup ? "JAR 备份设置" : null,
+          summary.hasCommandRisk ? "安全确认设置" : null,
         ].filter(Boolean);
         const tone = plan.legacySessions || !summary.hasSettings ? "info" : "warn";
         return (
@@ -3014,7 +3053,7 @@ export default function App() {
                 <div className={`config-import-note ${tone}`}>
                   {settingsParts.length === 0
                     ? "导入时连接按 id 合并，已存在的连接会跳过；不会改动当前主题与界面设置。文件不包含密码与密钥，导入后已保存的凭据不受影响。"
-                    : "导入时连接按 id 合并，已存在的连接会跳过；主题、偏好、布局与快捷片段会覆盖当前本机设置。文件不包含密码与密钥，导入后已保存的凭据不受影响。"}
+                    : "导入时连接按 id 合并，已存在的连接会跳过；主题、偏好、布局、快捷片段与 JAR 备份设置会覆盖当前本机设置。文件不包含密码与密钥，导入后已保存的凭据不受影响。"}
                 </div>
               </div>
             }
@@ -3047,6 +3086,17 @@ export default function App() {
       )}
 
       {showAbout && <AboutDialog onClose={() => setShowAbout(false)} />}
+
+      {showJar && (
+        <JarWorkspace
+          onToast={toast}
+          initialPath={jarInitialPath}
+          onClose={() => {
+            setShowJar(false);
+            setJarInitialPath(null);
+          }}
+        />
+      )}
 
       {showSettings && (
         <SettingsDialog

@@ -1125,12 +1125,13 @@ body.pointer-dragging .left-dock-resizer {
 .side-footer {
   border-top: 1px solid var(--sidebar-line);
   padding: 8px 10px;
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 5px;
 }
 
 .side-footer .btn {
-  flex: 1;
+  width: 100%;
   min-width: 0;
   padding: 0 5px;
   gap: 4px;
@@ -2344,13 +2345,17 @@ body.pointer-dragging .left-dock-resizer {
 }
 
 .transfer-dir {
-  width: 16px;
-  height: 16px;
+  min-width: 16px;
+  height: 18px;
+  padding: 0 5px;
   border-radius: 4px;
-  display: grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
   font-size: calc(10px * var(--ui-scale, 1));
   font-weight: 700;
+  white-space: nowrap;
   flex: 0 0 auto;
 }
 
@@ -2426,10 +2431,17 @@ body.pointer-dragging .left-dock-resizer {
 
 .transfer-meta {
   display: flex;
-  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
   font-size: calc(10px * var(--ui-scale, 1));
   color: var(--text-faint);
   font-family: var(--font-mono);
+}
+
+.transfer-meta .transfer-time {
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .transfer-meta .transfer-err {
@@ -2557,6 +2569,8 @@ body.pointer-dragging .left-dock-resizer {
 
 .empty .actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 10px;
   margin-top: 18px;
 }
@@ -6572,6 +6586,73 @@ body.pointer-dragging .left-dock-resizer {
   background: rgba(var(--danger-rgb), 0.1);
 }
 
+/* 文件管理区域内的上传冲突选择（不遮挡屏幕中心） */
+.file-op-inline-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  background: rgba(0, 0, 0, 0.42);
+}
+
+.file-op-inline {
+  width: 100%;
+  max-height: calc(100% - 8px);
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-line);
+  border-radius: 12px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+}
+
+.file-op-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.file-op-inline-head-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.file-op-inline-head-text strong {
+  color: var(--text);
+  font-size: calc(12.5px * var(--ui-scale, 1));
+  font-weight: 600;
+}
+
+.file-op-inline-head-text span {
+  color: var(--muted);
+  font-size: calc(10.5px * var(--ui-scale, 1));
+}
+
+.file-op-inline-body {
+  padding: 12px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.file-op-inline-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--control-bg);
+}
+
 .risk-dialog,
 .file-op-dialog {
   display: flex;
@@ -6896,5 +6977,718 @@ body.pointer-dragging .left-dock-resizer {
 @media (max-width: 940px) {
   .auto-dock.with-pinned > .manager-rail {
     display: none;
+  }
+}
+
+
+/* ---------------- JAR 工作区 ---------------- */
+
+.modal.jar-modal {
+  width: min(1180px, calc(100vw - 48px));
+  max-width: 1180px;
+  height: min(86vh, 860px);
+  max-height: calc(100vh - 48px);
+}
+
+.modal.jar-modal .modal-body {
+  padding: 0;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.modal.jar-modal .modal-foot {
+  align-items: center;
+}
+
+.jar-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-sunken);
+}
+
+.jar-landing {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 30px 28px;
+  text-align: center;
+}
+
+.jar-landing-icon {
+  width: 64px;
+  height: 64px;
+  border-radius: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.1);
+  border: 1px solid rgba(var(--accent-rgb), 0.25);
+  margin-bottom: 14px;
+}
+
+.jar-landing h3 {
+  margin: 0 0 8px;
+  font-size: calc(17px * var(--ui-scale, 1));
+  font-weight: 600;
+  color: var(--text);
+}
+
+.jar-landing p {
+  margin: 0;
+  max-width: 620px;
+  color: var(--muted);
+  font-size: calc(12px * var(--ui-scale, 1));
+  line-height: 1.9;
+}
+
+.jar-landing code,
+.jar-placeholder-desc code,
+.jar-feature-desc code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  color: var(--info);
+  background: var(--control-bg);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.jar-open-row {
+  width: min(720px, 100%);
+  display: flex;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.jar-path-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  background: var(--control-bg);
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  color: var(--text);
+  padding: 0 10px;
+  outline: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  user-select: text;
+}
+
+.jar-path-input:focus {
+  border-color: rgba(var(--accent-rgb), 0.55);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.07);
+}
+
+.jar-open-error {
+  width: min(720px, 100%);
+  margin-top: 12px;
+  text-align: left;
+}
+
+.jar-feature-grid {
+  width: min(760px, 100%);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 26px;
+  text-align: left;
+}
+
+.jar-feature-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-bg);
+  padding: 11px 13px;
+}
+
+.jar-feature-title {
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-weight: 600;
+  color: var(--text-dim);
+  margin-bottom: 4px;
+}
+
+.jar-feature-desc {
+  font-size: calc(11px * var(--ui-scale, 1));
+  color: var(--muted);
+  line-height: 1.75;
+}
+
+.jar-topbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-bg);
+}
+
+.jar-file-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  color: var(--text-dim);
+  font-size: calc(12px * var(--ui-scale, 1));
+}
+
+.jar-file-meta > svg {
+  color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.jar-file-name {
+  color: var(--text);
+  font-weight: 600;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jar-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--control-bg);
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.jar-badge.accent {
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.3);
+  background: rgba(var(--accent-rgb), 0.08);
+}
+
+.jar-badge.warn {
+  color: var(--warn);
+  border-color: rgba(var(--warn-rgb), 0.32);
+  background: rgba(var(--warn-rgb), 0.1);
+}
+
+.jar-topbar-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.jar-warnings {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 14px;
+  background: rgba(var(--warn-rgb), 0.08);
+  border-bottom: 1px solid rgba(var(--warn-rgb), 0.24);
+  color: var(--warn);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.6;
+}
+
+.jar-inline-error {
+  margin: 8px 14px 0;
+  flex: 0 0 auto;
+}
+
+.jar-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.jar-tree-pane {
+  flex: 0 0 320px;
+  width: 320px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--line);
+  background: var(--panel-bg);
+}
+
+.jar-search {
+  margin: 10px 10px 6px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  background: var(--control-bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+
+.jar-search:focus-within {
+  border-color: rgba(var(--accent-rgb), 0.5);
+}
+
+.jar-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: calc(12px * var(--ui-scale, 1));
+  user-select: text;
+}
+
+.jar-search-clear {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.jar-search-clear:hover {
+  color: var(--text);
+  background: var(--hover-bg);
+}
+
+.jar-tree {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 6px 12px;
+}
+
+.jar-tree-empty {
+  padding: 22px 10px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.jar-tree-row {
+  width: 100%;
+  height: 25px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-right: 6px;
+  border-radius: 5px;
+  color: var(--text-dim);
+  font-size: calc(12px * var(--ui-scale, 1));
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background 0.1s, color 0.1s;
+}
+
+.jar-tree-row:hover {
+  background: var(--hover-bg);
+  color: var(--text);
+}
+
+.jar-tree-row.file.active {
+  background: rgba(var(--accent-rgb), 0.13);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.22);
+}
+
+.jar-tree-row.dir {
+  color: var(--text-dim);
+}
+
+.jar-tree-chev {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  transition: transform 0.12s;
+}
+
+.jar-tree-chev.open {
+  transform: rotate(90deg);
+}
+
+.jar-tree-row .jar-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jar-tree-count {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+}
+
+.jar-tree-edit {
+  flex: 0 0 auto;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.18);
+}
+
+.jar-tree-lock {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 0 3px;
+  font-size: 9.5px;
+  line-height: 14px;
+}
+
+.jar-kind-tag {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  border: 1px solid var(--line);
+  background: var(--control-bg);
+  color: var(--muted);
+}
+
+.jar-kind-tag.class {
+  color: var(--info);
+  border-color: rgba(var(--info-rgb), 0.3);
+  background: rgba(var(--info-rgb), 0.12);
+}
+
+.jar-kind-tag.yaml {
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.32);
+  background: rgba(var(--accent-rgb), 0.12);
+}
+
+.jar-kind-tag.text {
+  color: var(--text-dim);
+}
+
+.jar-kind-tag.nestedJar {
+  color: var(--warn);
+  border-color: rgba(var(--warn-rgb), 0.28);
+  background: rgba(var(--warn-rgb), 0.1);
+}
+
+.jar-detail-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-bg);
+}
+
+.jar-detail-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-sunken);
+}
+
+.jar-detail-title {
+  flex: 1;
+  min-width: 120px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.jar-detail-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: calc(11.5px * var(--ui-scale, 1));
+  color: var(--text);
+  user-select: text;
+}
+
+.jar-detail-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.jar-detail-kind {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.jar-detail-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.jar-code {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: var(--control-bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: calc(12.5px * var(--ui-scale, 1));
+  line-height: 1.7;
+  padding: 12px 14px;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+  user-select: text;
+}
+
+.jar-code::selection {
+  background: rgba(var(--accent-rgb), 0.22);
+}
+
+.jar-edit-hint {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-bg);
+  color: var(--text-faint);
+  font-size: calc(10.5px * var(--ui-scale, 1));
+  line-height: 1.5;
+}
+
+.jar-placeholder {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px;
+  text-align: center;
+  color: var(--muted);
+  font-size: calc(12px * var(--ui-scale, 1));
+  overflow-y: auto;
+}
+
+.jar-placeholder > svg {
+  color: var(--text-faint);
+}
+
+.jar-placeholder-title {
+  color: var(--text-dim);
+  font-size: calc(13.5px * var(--ui-scale, 1));
+  font-weight: 500;
+}
+
+.jar-placeholder-desc {
+  max-width: 440px;
+  line-height: 1.85;
+}
+
+.jar-backup-note {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+  background: rgba(var(--accent-rgb), 0.07);
+  color: var(--text-dim);
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.55;
+  user-select: text;
+  word-break: break-all;
+}
+
+.jar-backup-note code {
+  font-family: var(--font-mono);
+  color: var(--accent);
+  font-size: 0.95em;
+}
+
+/* 设置：JAR 备份 */
+
+.jar-backup-template-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.jar-template-editor {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.jar-template-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 0 9px;
+  outline: none;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  user-select: text;
+}
+
+.jar-template-input:focus {
+  border-color: rgba(var(--accent-rgb), 0.55);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.07);
+}
+
+.jar-template-input.invalid {
+  border-color: rgba(var(--danger-rgb), 0.65);
+}
+
+.jar-template-error {
+  color: var(--danger);
+  font-size: 10.5px;
+  line-height: 1.55;
+}
+
+.jar-template-preview {
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+.risk-cmd-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.risk-cmd-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.risk-cmd-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.risk-cmd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--danger-rgb), 0.3);
+  background: rgba(var(--danger-rgb), 0.08);
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.risk-cmd-chip code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: inherit;
+}
+
+.risk-cmd-remove {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.risk-cmd-remove:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.risk-cmd-empty {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.risk-cmd-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.jar-template-preview code,
+.jar-backup-notes code,
+.settings-row-hint code {
+  font-family: var(--font-mono);
+  color: var(--info);
+  background: var(--control-bg);
+  border-radius: 3px;
+  padding: 0 3px;
+  font-size: 10.5px;
+}
+
+.jar-backup-notes {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.jar-backup-note-row {
+  font-size: calc(10.5px * var(--ui-scale, 1));
+  color: var(--muted);
+  line-height: 1.7;
+}
+
+@media (max-width: 900px) {
+  .jar-tree-pane {
+    flex-basis: 250px;
+    width: 250px;
+  }
+
+  .jar-feature-grid {
+    grid-template-columns: 1fr;
   }
 }

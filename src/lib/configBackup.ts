@@ -17,6 +17,10 @@ import {
   UI_SCALE_MAX,
   UI_SCALE_MIN,
   UI_SCALE_STEP,
+  normalizeCommandRiskList,
+  validateJarBackupTemplate,
+  type CommandRiskSettings,
+  type JarBackupSettings,
   type ManagerMode,
   type ManagerSide,
 } from "./prefs";
@@ -39,6 +43,8 @@ export interface ConfigSnapshot {
   fileWidth: number;
   snippets: CommandSnippet[];
   commandFavorites: CommandFavorite[];
+  jarBackup: JarBackupSettings;
+  commandRisk: CommandRiskSettings;
 }
 
 export interface ConfigBackupSettings {
@@ -60,6 +66,8 @@ export interface ConfigBackupSettings {
   };
   snippets?: CommandSnippet[];
   commandFavorites?: CommandFavorite[];
+  jarBackup?: Partial<JarBackupSettings>;
+  commandRisk?: Partial<CommandRiskSettings>;
 }
 
 export interface ParsedConfigBackup {
@@ -130,6 +138,14 @@ export function buildConfigBackup(
       },
       snippets: normalizeSnippets(snapshot.snippets),
       commandFavorites: normalizeCommandFavorites(snapshot.commandFavorites),
+      jarBackup: {
+        enabled: snapshot.jarBackup.enabled,
+        template: snapshot.jarBackup.template,
+      },
+      commandRisk: {
+        enabled: snapshot.commandRisk.enabled,
+        commands: normalizeCommandRiskList(snapshot.commandRisk.commands),
+      },
     },
   };
 }
@@ -306,6 +322,29 @@ function parseSettings(value: unknown): ConfigBackupSettings {
   if (Array.isArray(value.commandFavorites)) {
     settings.commandFavorites = normalizeCommandFavorites(value.commandFavorites);
   }
+  if (isRecord(value.jarBackup)) {
+    const jarBackup: Partial<JarBackupSettings> = {};
+    if (typeof value.jarBackup.enabled === "boolean") {
+      jarBackup.enabled = value.jarBackup.enabled;
+    }
+    if (typeof value.jarBackup.template === "string") {
+      const template = value.jarBackup.template.trim();
+      if (template && !validateJarBackupTemplate(template)) {
+        jarBackup.template = template;
+      }
+    }
+    if (Object.keys(jarBackup).length > 0) settings.jarBackup = jarBackup;
+  }
+  if (isRecord(value.commandRisk)) {
+    const commandRisk: Partial<CommandRiskSettings> = {};
+    if (typeof value.commandRisk.enabled === "boolean") {
+      commandRisk.enabled = value.commandRisk.enabled;
+    }
+    if (Array.isArray(value.commandRisk.commands)) {
+      commandRisk.commands = normalizeCommandRiskList(value.commandRisk.commands);
+    }
+    if (Object.keys(commandRisk).length > 0) settings.commandRisk = commandRisk;
+  }
   return settings;
 }
 
@@ -353,6 +392,8 @@ export function configImportSummary(plan: ParsedConfigBackup): {
   hasLayout: boolean;
   hasSnippets: boolean;
   hasFavorites: boolean;
+  hasJarBackup: boolean;
+  hasCommandRisk: boolean;
 } {
   const s = plan.settings;
   return {
@@ -363,5 +404,7 @@ export function configImportSummary(plan: ParsedConfigBackup): {
     hasLayout: Boolean(s.layout),
     hasSnippets: Boolean(s.snippets),
     hasFavorites: Boolean(s.commandFavorites),
+    hasJarBackup: Boolean(s.jarBackup),
+    hasCommandRisk: Boolean(s.commandRisk),
   };
 }

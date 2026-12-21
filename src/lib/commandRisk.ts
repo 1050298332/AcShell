@@ -1,4 +1,5 @@
 import { protectedPathReason } from "./fileRisk";
+import { getCommandRiskSettings, type CommandRiskSettings } from "./prefs";
 
 /**
  * 终端高风险命令识别：仅用于在回车执行前提醒并弹出二次确认。
@@ -177,6 +178,7 @@ function analyzeTokens(
   rawSegment: string,
   findings: CommandRiskFinding[],
   seen: Set<string>,
+  settings: CommandRiskSettings,
 ) {
   let tokens = stripWrappers(tokenize(rawSegment));
   // cmd /c "rd /s /q C:\dir"、PowerShell -Command "Remove-Item ..." 这类被引号包住的子命令
@@ -201,7 +203,7 @@ function analyzeTokens(
     ) &&
     tokens[shellCmdIdx + 1]
   ) {
-    const inner = analyzeRiskInternal(tokens[shellCmdIdx + 1], 1);
+    const inner = analyzeRiskInternal(tokens[shellCmdIdx + 1], 1, settings);
     if (inner) {
       for (const f of inner.findings) {
         addUnique(findings, seen, f.level, f.title, f.detail);
@@ -529,6 +531,7 @@ function analyzeSubstitutions(
   findings: CommandRiskFinding[],
   seen: Set<string>,
   depth: number,
+  settings: CommandRiskSettings,
 ) {
   if (depth <= 0) return;
   const subs: string[] = [];
@@ -538,7 +541,7 @@ function analyzeSubstitutions(
   const tickRe = /`([^`\n]+)`/g;
   while ((m = tickRe.exec(text)) !== null) subs.push(m[1]);
   for (const sub of subs) {
-    const inner = analyzeRiskInternal(sub, depth - 1);
+    const inner = analyzeRiskInternal(sub, depth - 1, settings);
     if (!inner) continue;
     for (const f of inner.findings) {
       addUnique(findings, seen, f.level, f.title, `${f.detail}（命令替换内）`);
@@ -546,7 +549,11 @@ function analyzeSubstitutions(
   }
 }
 
-function analyzeRiskInternal(input: string, depth: number): CommandRiskResult | null {
+function analyzeRiskInternal(
+  input: string,
+  depth: number,
+  settings: CommandRiskSettings,
+): CommandRiskResult | null {
   const text = input.replace(/\u0000/g, "").trim();
   if (!text) return null;
 
@@ -561,7 +568,22 @@ function analyzeRiskInternal(input: string, depth: number): CommandRiskResult | 
 
   for (const segment of segments) {
     if (segment.startsWith("#")) continue;
-    analyzeTokens(segment, findings, seen);
+    const before = findings.length;
+    analyzeTokens(segment, findings, seen, settings);
+    // 内置模式未命中时，再按用户配置的命令名列表兜底提醒（如普通 rm、sh、bash）
+    if (findings.length === before) {
+      const tokens = stripWrappers(tokenize(segment));
+      const base = commandBase(tokens[0]);
+      if (base && settings.commands.includes(base)) {
+        addUnique(
+          findings,
+          seen,
+          "high",
+          "需要二次确认的命令",
+          segment,
+        );
+      }
+    }
   }
 
   // 下载后直接交给解释器执行
@@ -606,7 +628,7 @@ function analyzeRiskInternal(input: string, depth: number): CommandRiskResult | 
     addUnique(findings, seen, "high", "下载内容并直接执行（Invoke-Expression）", text.slice(0, 200));
   }
 
-  if (depth > 0) analyzeSubstitutions(text, findings, seen, depth);
+  if (depth > 0) analyzeSubstitutions(text, findings, seen, depth, settings);
 
   if (!findings.length) return null;
   const level: CommandRiskLevel = findings.some((f) => f.level === "high") ? "high" : "medium";
@@ -618,6 +640,10 @@ function analyzeRiskInternal(input: string, depth: number): CommandRiskResult | 
   };
 }
 
-export function analyzeCommandRisk(input: string): CommandRiskResult | null {
-  return analyzeRiskInternal(input, 2);
+export function analyzeCommandRisk(
+  input: string,
+  settings: CommandRiskSettings = getCommandRiskSettings(),
+): CommandRiskResult | null {
+  if (!settings.enabled) return null;
+  return analyzeRiskInternal(input, 2, settings);
 }

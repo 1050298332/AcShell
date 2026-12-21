@@ -6,6 +6,11 @@ import type {
   FileMeta,
   Forward,
   ForwardInfo,
+  JarDecompileResult,
+  JarInfo,
+  JarSaveOptions,
+  JarSaveResult,
+  JarText,
   OpenInfo,
   RdpInfo,
   Session,
@@ -169,6 +174,16 @@ export const api = {
     invoke<string>("local_compress", { paths, dest: dest ?? null }),
   localExtract: (archive: string, dest?: string | null) =>
     invoke<string>("local_extract", { archive, dest: dest ?? null }),
+
+  jarOpen: (path: string) => invoke<JarInfo>("jar_open", { path }),
+  jarReadEntry: (path: string, entry: string) =>
+    invoke<JarText>("jar_read_entry", { path, entry }),
+  jarSaveEntry: (path: string, entry: string, content: string, options: JarSaveOptions) =>
+    invoke<JarSaveResult>("jar_save_entry", { path, entry, content, options }),
+  jarExportText: (path: string, content: string) =>
+    invoke<void>("jar_export_text", { path, content }),
+  jarDecompileClass: (path: string, entry: string) =>
+    invoke<JarDecompileResult>("jar_decompile_class", { path, entry }),
 };
 
 export function errText(e: unknown): string {

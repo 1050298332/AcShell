@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AcShell",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "identifier": "cn.aclles.acshell",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build && npm run build:rdp",
+    "beforeBuildCommand": "npm run build && npm run build:rdp && node scripts/prepare-jre.mjs",
     "frontendDist": "../dist"
   },
   "app": {
@@ -41,6 +41,10 @@
     ],
     "category": "DeveloperTool",
     "externalBin": ["binaries/acshell-rdp"],
+    "resources": {
+      "resources/jre/": "jre/",
+      "resources/vineflower/": "vineflower/"
+    },
     "windows": {
       "nsis": {
         "languages": ["SimpChinese"],

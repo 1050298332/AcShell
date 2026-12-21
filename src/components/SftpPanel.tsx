@@ -70,6 +70,19 @@ function joinRemote(dir: string, name: string): string {
   return trimmed ? `${trimmed}/${name}` : `/${name}`;
 }
 
+function formatTransferTime(ts?: number): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  if (d.toDateString() === now.toDateString()) return time;
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
+  }
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
+}
+
 export function SftpPanel({
   termId,
   active,
@@ -927,8 +940,11 @@ export function SftpPanel({
             return (
               <div key={t.id} className={`transfer-item ${t.status}`}>
                 <div className="transfer-line">
-                  <span className={`transfer-dir ${t.kind}`}>
-                    {t.kind === "upload" ? "↑" : "↓"}
+                  <span
+                    className={`transfer-dir ${t.kind}`}
+                    title={t.kind === "upload" ? "上传（本机 → 服务器）" : "下载（服务器 → 本机）"}
+                  >
+                    {t.kind === "upload" ? "↑ 上传" : "↓ 下载"}
                   </span>
                   <span className="transfer-name" title={`${t.source} → ${t.target}`}>
                     {t.name}
@@ -973,6 +989,16 @@ export function SftpPanel({
                     {t.total > 0
                       ? `${formatSize(t.bytes)} / ${formatSize(t.total)}`
                       : formatSize(t.bytes)}
+                  </span>
+                  <span className="transfer-time">
+                    {t.kind === "upload" ? "上传" : "下载"}
+                    {t.status === "queued" && t.createdAt
+                      ? ` · 加入 ${formatTransferTime(t.createdAt)}`
+                      : ""}
+                    {t.startedAt ? ` · 开始 ${formatTransferTime(t.startedAt)}` : ""}
+                    {t.finishedAt
+                      ? ` · ${t.status === "done" ? "完成" : "结束"} ${formatTransferTime(t.finishedAt)}`
+                      : ""}
                   </span>
                   {t.status === "error" && t.message && (
                     <span className="transfer-err" title={t.message}>
