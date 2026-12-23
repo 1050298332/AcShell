@@ -68,11 +68,11 @@ def main():
     accent_lo = (24, 170, 140)
 
     radius = 210
-    img = [(0.0, 0.0, 0.0)] * (S * S)
+    img = [(0.0, 0.0, 0.0, 0.0)] * (S * S)
     cx = cy = (S - 1) / 2
     hw = hh = S / 2 - 16
 
-    # 背景：圆角方形 + 竖向渐变
+    # 背景：圆角方形 + 竖向渐变；圆角外透明，避免图标四角出现黑色方块
     for y in range(S):
         t = y / (S - 1)
         base = gradient(bg_top, bg_bottom, t)
@@ -80,7 +80,7 @@ def main():
             d = sd_round_box(x, y, cx, cy, hw, hh, radius)
             a = coverage(d, 1.6)
             if a > 0:
-                img[y * S + x] = over((0, 0, 0), base, a)
+                img[y * S + x] = (base[0], base[1], base[2], a)
 
     # 内层描边
     for y in range(S):
@@ -88,7 +88,10 @@ def main():
             ring = abs(sd_round_box(x, y, cx, cy, hw - 34, hh - 34, radius - 30)) - 4
             a = coverage(ring, 1.4) * 0.55
             if a > 0:
-                img[y * S + x] = over(img[y * S + x], (60, 220, 185), a)
+                idx = y * S + x
+                cur = img[idx]
+                rgb = over(cur[:3], (60, 220, 185), a)
+                img[idx] = (rgb[0], rgb[1], rgb[2], cur[3] if cur[3] > 0 else a)
 
     stroke = 52.0
     # ">" 折线
@@ -99,7 +102,8 @@ def main():
 
     for y in range(S):
         for x in range(S):
-            cur = img[y * S + x]
+            idx = y * S + x
+            cur = img[idx]
             d = min(
                 sd_segment(x, y, seg1[0][0], seg1[0][1], seg1[1][0], seg1[1][1]) - stroke / 2,
                 sd_segment(x, y, seg2[0][0], seg2[0][1], seg2[1][0], seg2[1][1]) - stroke / 2,
@@ -109,15 +113,22 @@ def main():
             if a > 0:
                 t = max(0.0, min(1.0, (y - 300) / 440))
                 col = gradient(accent_hi, accent_lo, t)
-                cur = over(cur, col, a)
-                img[y * S + x] = cur
+                rgb = over(cur[:3], col, a)
+                img[idx] = (rgb[0], rgb[1], rgb[2], cur[3] if cur[3] > 0 else a)
 
     raw = bytearray()
     for y in range(S):
         raw.append(0)  # 每行 filter=0
         for x in range(S):
-            r, g, b = img[y * S + x]
-            raw.extend((int(r + 0.5), int(g + 0.5), int(b + 0.5), 255))
+            r, g, b, a = img[y * S + x]
+            raw.extend(
+                (
+                    int(r + 0.5),
+                    int(g + 0.5),
+                    int(b + 0.5),
+                    max(0, min(255, int(a * 255 + 0.5))),
+                )
+            )
 
     def chunk(tag, data):
         c = struct.pack(">I", len(data)) + tag + data

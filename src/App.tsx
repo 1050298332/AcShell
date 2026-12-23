@@ -104,6 +104,7 @@ import {
   type ParsedConfigBackup,
 } from "./lib/configBackup";
 import { tabDisplayNames } from "./lib/tabs";
+import { markAppReady } from "./lib/splash";
 import {
   computeSplitLayout,
   insertSplitLeaf,
@@ -441,7 +442,8 @@ export default function App() {
     api
       .sessions()
       .then(setSessions)
-      .catch((e) => toast(errText(e), "error"));
+      .catch((e) => toast(errText(e), "error"))
+      .finally(() => markAppReady());
   }, [toast]);
 
   const patchTab = useCallback((id: string, patch: Partial<Tab>) => {
@@ -3032,10 +3034,21 @@ export default function App() {
           summary.hasCommandRisk ? "安全确认设置" : null,
         ].filter(Boolean);
         const tone = plan.legacySessions || !summary.hasSettings ? "info" : "warn";
+        const jarBackup = plan.settings.jarBackup;
+        const commandRisk = plan.settings.commandRisk;
+        const riskOff = commandRisk?.enabled === false;
+        const backupOff = jarBackup?.enabled === false;
+        const confirmText = configImportBusy
+          ? "导入中…"
+          : riskOff
+            ? "确认导入并关闭安全确认"
+            : backupOff
+              ? "确认导入并关闭自动备份"
+              : "确认导入";
         return (
           <ConfirmDialog
             title="导入配置"
-            confirmText={configImportBusy ? "导入中…" : "确认导入"}
+            confirmText={confirmText}
             message={
               <div className="config-import-confirm">
                 <div>
@@ -3050,10 +3063,38 @@ export default function App() {
                           : ""
                       }。`}
                 </div>
+                {jarBackup && (typeof jarBackup.enabled === "boolean" || jarBackup.template) && (
+                  <div className={`config-import-note ${backupOff ? "warn" : "info"}`}>
+                    JAR 保存前自动备份：
+                    {typeof jarBackup.enabled === "boolean"
+                      ? jarBackup.enabled
+                        ? "开启"
+                        : "将关闭（保存 JAR 时不会自动生成备份）"
+                      : "保持当前开关"}
+                    {jarBackup.template ? `；备份文件名模板：${jarBackup.template}` : ""}
+                  </div>
+                )}
+                {commandRisk && (typeof commandRisk.enabled === "boolean" || commandRisk.commands) && (
+                  <div className={`config-import-note ${riskOff ? "warn" : "info"}`}>
+                    高风险命令二次确认：
+                    {typeof commandRisk.enabled === "boolean"
+                      ? commandRisk.enabled
+                        ? "开启"
+                        : "将关闭（危险命令不再弹出确认）"
+                      : "保持当前开关"}
+                    {commandRisk.commands
+                      ? `；自定义风险命令 ${
+                          commandRisk.commands.length > 0
+                            ? commandRisk.commands.join("、")
+                            : "（空）"
+                        }`
+                      : ""}
+                  </div>
+                )}
                 <div className={`config-import-note ${tone}`}>
                   {settingsParts.length === 0
                     ? "导入时连接按 id 合并，已存在的连接会跳过；不会改动当前主题与界面设置。文件不包含密码与密钥，导入后已保存的凭据不受影响。"
-                    : "导入时连接按 id 合并，已存在的连接会跳过；主题、偏好、布局、快捷片段与 JAR 备份设置会覆盖当前本机设置。文件不包含密码与密钥，导入后已保存的凭据不受影响。"}
+                    : "导入时连接按 id 合并，已存在的连接会跳过；主题、偏好、布局、快捷片段、JAR 备份设置与安全确认设置会覆盖当前本机设置。文件不包含密码与密钥，导入后已保存的凭据不受影响。"}
                 </div>
               </div>
             }

@@ -143,6 +143,10 @@ fn merge_sessions(state: &State<'_, AppState>, parsed: Vec<Session>) -> Result<I
 /// 从 JSON 导入会话（跳过已存在的 id），返回合并后的会话列表。
 #[tauri::command]
 pub fn sessions_import(state: State<'_, AppState>, path: String) -> Result<ImportResult, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件失败：{e}"))?;
+    if meta.len() > CONFIG_BACKUP_MAX_BYTES {
+        return Err("会话文件超过 8 MiB，无法导入".into());
+    }
     let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败：{e}"))?;
     let parsed: Vec<Session> =
         serde_json::from_str(&raw).map_err(|e| format!("不是有效的会话 JSON：{e}"))?;
@@ -1249,7 +1253,21 @@ pub async fn sftp_download(
             emit("progress", bytes, total, None);
         }
     };
-    let result = with_sftp!(state, term_id, s => sftp::download(s, &remote, &local, &cancel, &progress));
+    let result: Result<(), String> = async {
+        let conn = state.conn(&term_id)?;
+        let ssh = conn
+            .ssh
+            .clone()
+            .ok_or_else(|| "当前终端不是 SSH 会话".to_string())?;
+        let session = ssh.sftp.lock().await.clone();
+        let s = session
+            .as_ref()
+            .ok_or_else(|| "服务器未启用 SFTP 子系统".to_string())?;
+        sftp::download(s, &remote, &local, &cancel, &progress)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+    .await;
     state.transfers.lock().unwrap().remove(&id);
     let (bytes, total) = *seen.lock().unwrap();
     let cancelled = cancel.load(Ordering::Relaxed);
@@ -1304,7 +1322,21 @@ pub async fn sftp_upload(
             emit("progress", bytes, total, None);
         }
     };
-    let result = with_sftp!(state, term_id, s => sftp::upload(s, &local, &remote_dir, &cancel, &progress));
+    let result: Result<String, String> = async {
+        let conn = state.conn(&term_id)?;
+        let ssh = conn
+            .ssh
+            .clone()
+            .ok_or_else(|| "当前终端不是 SSH 会话".to_string())?;
+        let session = ssh.sftp.lock().await.clone();
+        let s = session
+            .as_ref()
+            .ok_or_else(|| "服务器未启用 SFTP 子系统".to_string())?;
+        sftp::upload(s, &local, &remote_dir, &cancel, &progress)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+    .await;
     state.transfers.lock().unwrap().remove(&id);
     let (bytes, total) = *seen.lock().unwrap();
     let cancelled = cancel.load(Ordering::Relaxed);
@@ -1613,8 +1645,8 @@ pub async fn sftp_compress(
     let s = session
         .as_ref()
         .ok_or_else(|| "服务器未启用 SFTP 子系统".to_string())?;
-    let clean = path.trim_end_matches('/');
-    if clean.is_empty() {
+    let clean = sftp::absolute_remote(s, path.trim()).await;
+    if clean == "/" || clean.is_empty() {
         return Err("不能压缩根目录".to_string());
     }
     let meta = s
@@ -1622,8 +1654,8 @@ pub async fn sftp_compress(
         .await
         .map_err(|e| format!("远端路径不存在：{e}"))?;
     let is_dir = meta.file_type().is_dir();
-    let name = sftp::basename(clean);
-    let parent = sftp::parent_of(clean);
+    let name = sftp::basename(&clean);
+    let parent = sftp::parent_of(&clean);
     let stem = if is_dir {
         name.clone()
     } else {
@@ -1697,7 +1729,10 @@ pub async fn sftp_extract(
     let s = session
         .as_ref()
         .ok_or_else(|| "服务器未启用 SFTP 子系统".to_string())?;
-    let clean = path.trim_end_matches('/').to_string();
+    let clean = sftp::absolute_remote(s, path.trim()).await;
+    if clean == "/" || clean.is_empty() {
+        return Err("不能解压根目录".to_string());
+    }
     let name = sftp::basename(&clean);
     let kind = localfs::archive_kind(&name).ok_or_else(|| {
         "不支持的压缩格式（支持 zip / tar / tar.gz / tgz / gz）".to_string()
@@ -1711,7 +1746,7 @@ pub async fn sftp_extract(
     }
     let parent = sftp::parent_of(&clean);
     let dest_dir = match dest.filter(|d| !d.trim().is_empty()) {
-        Some(d) => d,
+        Some(d) => sftp::absolute_remote(s, d.trim()).await,
         None => {
             let stem = localfs::archive_stem(&name);
             sftp::unique_remote(s, &parent, &stem)
@@ -1723,7 +1758,7 @@ pub async fn sftp_extract(
     let archive_q = sh_quote(&clean);
     let cmd = match kind {
         localfs::ArchiveKind::Zip => {
-            format!("mkdir -p {dest_q} && unzip -o -q {archive_q} -d {dest_q}")
+            format!("mkdir -p {dest_q} && unzip -n -q {archive_q} -d {dest_q}")
         }
         localfs::ArchiveKind::Tar | localfs::ArchiveKind::TarGz => {
             format!("mkdir -p {dest_q} && tar -xf {archive_q} -C {dest_q}")

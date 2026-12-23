@@ -24,11 +24,17 @@ export interface CommandRiskResult {
 export function stripShellPrompt(line: string): string {
   let s = line.replace(/\u00a0/g, " ").trimStart();
   const patterns: RegExp[] = [
-    /^(?:\([^)]*\)\s*)?\[[^\]]+\]\s*[#$%]\s+/, // [root@host ~]#
-    /^(?:\([^)]*\)\s*)?[^\s@]+@[^\s:]+(?::[^\s]*)?[$#%]\s+/, // user@host:~$
-    /^PS\s+[A-Za-z]:\\[^>]*>\s*/i, // PowerShell
-    /^[A-Za-z]:\\[^>]*>\s*/, // CMD
-    /^(?:[^\s$#%>]*[$#%>])\s+/, // 简单提示符 $ / # / % / >
+    /^(?:\([^)]*\)\s*)?\[[^\]]+\]\s*[#$%>]\s+/, // [root@host ~]# / [user@host path]$
+    // user@host:~$ / user@host ~ %（macOS zsh 默认提示符）/ user@host:path# / fish user@host ~>
+    /^(?:\([^)]*\)\s*)?[^\s@]+@[^\s:]+(?::[^\s]*)?(?:\s+[^#$%>\r\n]*?)?\s*[$#%>]\s+/,
+    // host ~ % / host /path # / host ~>
+    /^(?:\([^)]*\)\s*)?[A-Za-z0-9._-]+\s+(?:~|\/)[^\s]*\s*[$#%>]\s+/,
+    /^PS(?:\s+[A-Za-z]:\\[^>]*)?>\s*/i, // PowerShell：PS C:\path> / PS>
+    /^(?:[A-Za-z]:\\|\\\\)[^>]*>\s*/, // CMD：C:\path> / \\server\share>
+    // oh-my-zsh / 常见主题：➜  dir git:(main) ✗
+    /^(?:➜|❯|λ)\s+.*?git:\([^)]*\)\s*(?:[✗✔]\s*)?/,
+    /^(?:➜|❯|λ|✔|✗)\s+/, // Starship / 极简主题：❯ command
+    /^(?:\([^)]*\)\s*)?[^\s$#%>]*[$#%>]\s+/, // 简单提示符 $ / # / % / >
   ];
   for (const re of patterns) {
     if (re.test(s)) {

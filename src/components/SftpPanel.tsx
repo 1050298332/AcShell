@@ -922,10 +922,11 @@ export function SftpPanel({
               清除已完成
             </button>
           </div>
-          {transfers.length === 0 && (
-            <div className="transfer-empty">暂无传输任务</div>
-          )}
-          {transfers.map((t) => {
+          <div className="transfer-list-body">
+            {transfers.length === 0 && (
+              <div className="transfer-empty">暂无传输任务</div>
+            )}
+            {transfers.map((t) => {
             const pct =
               t.total > 0
                 ? Math.min(100, Math.round((t.bytes / t.total) * 100))
@@ -1012,6 +1013,7 @@ export function SftpPanel({
               </div>
             );
           })}
+          </div>
         </div>
       )}
 

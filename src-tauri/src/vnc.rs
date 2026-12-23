@@ -72,7 +72,7 @@ pub async fn start(host: &str, port: u16) -> Result<VncRelay> {
 
     let task = tokio::spawn(async move {
         let mut conns: JoinSet<()> = JoinSet::new();
-        let mut first = Some(first);
+        let first = std::sync::Arc::new(tokio::sync::Mutex::new(Some(first)));
         loop {
             tokio::select! {
                 _ = &mut rx => break,
@@ -81,7 +81,7 @@ pub async fn start(host: &str, port: u16) -> Result<VncRelay> {
                         Ok((client, _)) => {
                             let host = host.clone();
                             let token = task_token.clone();
-                            let server = first.take();
+                            let server = first.clone();
                             conns.spawn(async move {
                                 if let Err(e) = bridge(client, &host, port, server, &token).await {
                                     eprintln!("[vnc] 中继连接结束：{e:#}");
@@ -120,7 +120,7 @@ async fn bridge(
     client: TcpStream,
     host: &str,
     port: u16,
-    server: Option<TcpStream>,
+    server: std::sync::Arc<tokio::sync::Mutex<Option<TcpStream>>>,
     token: &str,
 ) -> Result<()> {
     let _ = client.set_nodelay(true);
@@ -144,7 +144,9 @@ async fn bridge(
     .await
     .context("WebSocket 握手失败")?;
 
-    let tcp = match server {
+    // 仅在 WebSocket token 校验通过后取用预连接，避免未授权连接消耗首条预连接
+    let preconnected = server.lock().await.take();
+    let tcp = match preconnected {
         Some(tcp) => tcp,
         None => timeout_connect(host, port)
             .await

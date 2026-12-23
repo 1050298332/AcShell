@@ -185,20 +185,13 @@ fn split_user(raw: &str) -> (Option<String>, String) {
 /// 找到 sidecar 可执行文件。打包后它和主程序同目录；开发时在
 /// `src-tauri/rdp-helper/target/{debug,release}` 下。
 fn helper_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("ACSHELL_RDP_HELPER") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-
     let name = if cfg!(windows) {
         "acshell-rdp.exe"
     } else {
         "acshell-rdp"
     };
-    let mut candidates: Vec<PathBuf> = Vec::new();
 
+    // 发布包只信任安装目录内的 sidecar
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             // 安装包：macOS 在 Contents/MacOS，Windows / Linux 在可执行文件旁边
@@ -209,29 +202,48 @@ fn helper_path() -> Option<PathBuf> {
             if let Some(found) = find_in_dir(&dir.join("..").join("Resources")) {
                 return Some(found);
             }
-            // 开发：target/debug/acshell → src-tauri/rdp-helper/target/debug/acshell-rdp
-            for profile in ["debug", "release"] {
-                candidates.push(
-                    dir.join("../../rdp-helper/target")
-                        .join(profile)
-                        .join(name),
-                );
+        }
+    }
+
+    // 开发调试：环境变量与源码目录回退仅在 debug 构建启用
+    #[cfg(debug_assertions)]
+    {
+        if let Some(path) = std::env::var_os("ACSHELL_RDP_HELPER") {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return Some(path);
             }
         }
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        for rel in [
-            "rdp-helper/target/debug",
-            "rdp-helper/target/release",
-            "src-tauri/rdp-helper/target/debug",
-            "src-tauri/rdp-helper/target/release",
-        ] {
-            candidates.push(cwd.join(rel).join(name));
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                // 开发：target/debug/acshell → src-tauri/rdp-helper/target/debug/acshell-rdp
+                for profile in ["debug", "release"] {
+                    candidates.push(
+                        dir.join("../../rdp-helper/target")
+                            .join(profile)
+                            .join(name),
+                    );
+                }
+            }
         }
+        if let Ok(cwd) = std::env::current_dir() {
+            for rel in [
+                "rdp-helper/target/debug",
+                "rdp-helper/target/release",
+                "src-tauri/rdp-helper/target/debug",
+                "src-tauri/rdp-helper/target/release",
+            ] {
+                candidates.push(cwd.join(rel).join(name));
+            }
+        }
+        return candidates.into_iter().find(|p| p.is_file());
     }
 
-    candidates.into_iter().find(|p| p.is_file())
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
 }
 
 /// 在同目录里找 sidecar。兼容 Tauri 打包后去掉目标三元组后缀（`acshell-rdp`）

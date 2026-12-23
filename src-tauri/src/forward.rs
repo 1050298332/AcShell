@@ -189,8 +189,7 @@ pub fn find_remote(table: &RemoteTable, port: u16, addr: &str) -> Option<(String
                 && (f.bind_addr == addr
                     || f.bind_addr == "0.0.0.0"
                     || f.bind_addr == "::"
-                    || addr == "127.0.0.1"
-                    || addr == "localhost")
+                    || f.bind_addr == "[::]")
         })
         .map(|f| (f.dest_host.clone(), f.dest_port))
 }
@@ -210,6 +209,16 @@ impl Task {
             j.abort();
         }
     }
+}
+
+fn is_loopback_bind(addr: &str) -> bool {
+    let a = addr.trim().trim_start_matches('[').trim_end_matches(']');
+    if a.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    a.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 /// 统一入口，按 kind 启动。
@@ -252,6 +261,11 @@ pub async fn start(
             })
         }
         "dynamic" => {
+            if !is_loopback_bind(addr) {
+                return Err(anyhow!(
+                    "SOCKS5 动态转发仅允许绑定本机回环地址（127.0.0.1 或 ::1），避免无认证代理暴露到网络"
+                ));
+            }
             let (bound, join) = start_dynamic(handle, addr, bind_port).await?;
             Ok(Task {
                 bound_port: bound,

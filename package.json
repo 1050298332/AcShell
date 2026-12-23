@@ -1,7 +1,7 @@
 {
   "name": "acshell",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "AcShell · 艾壳终端 —— 国产 SSH / SFTP 终端工作台",
   "license": "MIT",
   "author": "Aclles",

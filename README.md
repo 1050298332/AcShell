@@ -18,7 +18,7 @@
 
 ## 下载
 
-安装包与 SHA-256 校验文件在 Releases 页面单独提供，不提交到仓库。当前版本 `0.2.0`，提供 macOS（Apple Silicon）`dmg` 与 Windows `x64` 安装包。
+安装包与 SHA-256 校验文件在 Releases 页面单独提供，不提交到仓库。当前版本 `0.2.1`，提供 macOS（Apple Silicon）`dmg` 与 Windows `x64` 安装包。
 
 - [Gitee Releases](https://gitee.com/zhao_yunmeng/ac-shell/releases)
 - [GitHub Releases](https://github.com/1050298332/AcShell/releases)

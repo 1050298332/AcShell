@@ -3,9 +3,450 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
     <title>AcShell · 艾壳终端</title>
+    <style>
+      /* 启动加载层：内联在 HTML 中，确保首帧即显示，覆盖 WebView 初始化阶段的白屏 */
+      html, body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #080b10;
+      }
+      #root { opacity: 0; }
+      body.app-ready #root {
+        opacity: 1;
+        transition: opacity 0.55s ease 0.05s;
+      }
+      #app-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        overflow: hidden;
+        background:
+          radial-gradient(1200px 700px at 50% 42%, rgba(22, 54, 58, 0.32), transparent 65%),
+          radial-gradient(900px 600px at 80% 110%, rgba(25, 72, 110, 0.18), transparent 65%),
+          #080b10;
+        color: #dde4ee;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+        transition: opacity 0.55s cubic-bezier(.4, 0, .2, 1),
+          transform 0.7s cubic-bezier(.16, 1, .3, 1),
+          filter 0.55s ease;
+        will-change: opacity, transform, filter;
+      }
+      #app-splash.leaving {
+        opacity: 0;
+        transform: scale(1.06) translateY(-10px);
+        filter: blur(8px);
+        pointer-events: none;
+      }
+      .splash-aurora {
+        position: absolute;
+        border-radius: 50%;
+        filter: blur(80px);
+        opacity: 0.35;
+        pointer-events: none;
+        animation: splashAuroraFloat 9s ease-in-out infinite alternate;
+      }
+      .splash-aurora.a1 { width: 460px; height: 460px; left: 12%; top: 8%; background: rgba(56, 217, 169, 0.20); }
+      .splash-aurora.a2 { width: 520px; height: 520px; right: 8%; bottom: -8%; background: rgba(90, 169, 255, 0.16); animation-delay: -4s; }
+      .splash-aurora.a3 { width: 340px; height: 340px; left: 52%; top: 58%; background: rgba(94, 240, 200, 0.10); animation-delay: -2s; }
+      @keyframes splashAuroraFloat {
+        from { transform: translate3d(-12px, -8px, 0) scale(1); }
+        to { transform: translate3d(18px, 14px, 0) scale(1.12); }
+      }
+      #splashFx {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 1;
+      }
+      .splash-grid {
+        position: absolute;
+        inset: -40px;
+        z-index: 1;
+        pointer-events: none;
+        background-image:
+          linear-gradient(rgba(56, 217, 169, 0.055) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(56, 217, 169, 0.055) 1px, transparent 1px);
+        background-size: 44px 44px;
+        mask-image: radial-gradient(ellipse 62% 58% at 50% 46%, #000 18%, transparent 78%);
+        -webkit-mask-image: radial-gradient(ellipse 62% 58% at 50% 46%, #000 18%, transparent 78%);
+        opacity: 0.65;
+        animation: splashGridDrift 14s linear infinite;
+      }
+      @keyframes splashGridDrift {
+        from { transform: translate3d(0, 0, 0); }
+        to { transform: translate3d(44px, 44px, 0); }
+      }
+      .splash-vignette {
+        position: absolute;
+        inset: 0;
+        z-index: 2;
+        pointer-events: none;
+        background:
+          radial-gradient(ellipse at center, transparent 50%, rgba(3, 5, 8, 0.72) 100%),
+          repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.012) 0 1px, transparent 1px 3px);
+      }
+      .splash-inner {
+        position: absolute;
+        inset: 0;
+        z-index: 10;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 30px;
+      }
+      .splash-brand {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 26px;
+      }
+      .splash-mark-wrap {
+        position: relative;
+        width: 128px;
+        height: 128px;
+        perspective: 800px;
+      }
+      .splash-ring {
+        position: absolute;
+        inset: -22px;
+        border-radius: 44px;
+        pointer-events: none;
+      }
+      .splash-ring.r1 {
+        border: 1px solid rgba(56, 217, 169, 0.20);
+        box-shadow: 0 0 40px rgba(56, 217, 169, 0.10);
+        animation: splashRingPulse 2.6s ease-in-out infinite;
+      }
+      .splash-ring.r2 {
+        inset: -42px;
+        border-radius: 58px;
+        border: 1px dashed rgba(56, 217, 169, 0.16);
+        animation: splashRingSpin 12s linear infinite;
+      }
+      .splash-ring.r2::before {
+        content: "";
+        position: absolute;
+        top: -3px;
+        left: 50%;
+        width: 6px;
+        height: 6px;
+        margin-left: -3px;
+        border-radius: 50%;
+        background: #5ef0c8;
+        box-shadow: 0 0 12px 2px rgba(56, 217, 169, 0.8);
+      }
+      @keyframes splashRingPulse {
+        0%, 100% { transform: scale(0.98); opacity: 0.55; }
+        50% { transform: scale(1.04); opacity: 1; }
+      }
+      @keyframes splashRingSpin {
+        to { transform: rotate(360deg); }
+      }
+      .splash-mark {
+        position: relative;
+        width: 128px;
+        height: 128px;
+        border-radius: 27px;
+        transform-style: preserve-3d;
+        opacity: 0;
+        animation: splashMarkEnter 0.9s cubic-bezier(.16, 1, .3, 1) 0.06s forwards;
+        filter: drop-shadow(0 14px 34px rgba(56, 217, 169, 0.28));
+      }
+      .splash-mark svg {
+        width: 100%;
+        height: 100%;
+        display: block;
+        overflow: visible;
+      }
+      .splash-mark::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        border-radius: inherit;
+        overflow: hidden;
+        background: linear-gradient(115deg, transparent 30%, rgba(255, 255, 255, 0.18) 48%, transparent 62%);
+        background-size: 280% 280%;
+        mix-blend-mode: screen;
+        animation: splashMarkSheen 3.4s ease-in-out 0.9s infinite;
+        pointer-events: none;
+      }
+      @keyframes splashMarkEnter {
+        0% {
+          opacity: 0;
+          transform: perspective(800px) rotateX(42deg) rotateZ(-8deg) scale(0.66);
+          filter: drop-shadow(0 0 0 rgba(56, 217, 169, 0));
+        }
+        58% {
+          opacity: 1;
+          transform: perspective(800px) rotateX(-7deg) rotateZ(1.5deg) scale(1.06);
+        }
+        100% {
+          opacity: 1;
+          transform: perspective(800px) rotateX(0) rotateZ(0) scale(1);
+          filter: drop-shadow(0 14px 34px rgba(56, 217, 169, 0.28));
+        }
+      }
+      @keyframes splashMarkSheen {
+        0%, 55% { background-position: 140% 50%; opacity: 0; }
+        68% { opacity: 0.9; }
+        100% { background-position: -40% 50%; opacity: 0; }
+      }
+      .splash-chev {
+        fill: none;
+        stroke: url(#splashAccentGrad);
+        stroke-width: 52;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        stroke-dasharray: 532;
+        stroke-dashoffset: 532;
+        filter: url(#splashNeonGlow);
+        animation: splashDrawIn 0.52s cubic-bezier(.4, 0, .2, 1) 0.3s forwards;
+      }
+      .splash-cursor-line {
+        fill: none;
+        stroke: url(#splashAccentGrad);
+        stroke-width: 52;
+        stroke-linecap: round;
+        stroke-dasharray: 152;
+        stroke-dashoffset: 152;
+        filter: url(#splashNeonGlow);
+        animation: splashDrawIn 0.26s cubic-bezier(.4, 0, .2, 1) 0.3s forwards;
+      }
+      @keyframes splashDrawIn {
+        to { stroke-dashoffset: 0; }
+      }
+      .splash-brand-text {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 7px;
+      }
+      .splash-brand-name {
+        display: flex;
+        font-size: 58px;
+        line-height: 1;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+        color: #eef7f5;
+        text-shadow: 0 0 28px rgba(56, 217, 169, 0.18);
+      }
+      .splash-brand-name span {
+        display: inline-block;
+        opacity: 0;
+        transform: translateY(18px) rotateX(55deg);
+        animation: splashLetterIn 0.55s cubic-bezier(.16, 1, .3, 1) forwards;
+      }
+      .splash-brand-name span:nth-child(1) { animation-delay: 0.28s; }
+      .splash-brand-name span:nth-child(2) { animation-delay: 0.33s; }
+      .splash-brand-name span:nth-child(3) { animation-delay: 0.38s; }
+      .splash-brand-name span:nth-child(4) { animation-delay: 0.43s; }
+      .splash-brand-name span:nth-child(5) { animation-delay: 0.48s; }
+      .splash-brand-name span:nth-child(6) { animation-delay: 0.53s; }
+      .splash-brand-name span:nth-child(7) { animation-delay: 0.58s; }
+      @keyframes splashLetterIn {
+        to { opacity: 1; transform: translateY(0) rotateX(0); }
+      }
+      .splash-brand-name .accent {
+        background: linear-gradient(180deg, #5ef0c8, #38d9a9);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+        filter: drop-shadow(0 0 16px rgba(56, 217, 169, 0.35));
+      }
+      .splash-brand-sub {
+        font-size: 14px;
+        letter-spacing: 7px;
+        color: #9aa8ba;
+        opacity: 0;
+        animation: splashSubIn 0.6s ease 0.62s forwards;
+        padding-left: 3px;
+      }
+      .splash-brand-sub::after {
+        content: "";
+        display: inline-block;
+        width: 6px;
+        height: 6px;
+        margin-left: 10px;
+        border-radius: 50%;
+        background: #38d9a9;
+        box-shadow: 0 0 10px #38d9a9;
+        vertical-align: 2px;
+        animation: splashDotPulse 1.4s ease-in-out infinite;
+      }
+      @keyframes splashSubIn {
+        from { opacity: 0; transform: translateY(10px); letter-spacing: 13px; }
+        to { opacity: 1; transform: translateY(0); letter-spacing: 7px; }
+      }
+      @keyframes splashDotPulse {
+        0%, 100% { opacity: 0.35; transform: scale(0.8); }
+        50% { opacity: 1; transform: scale(1.15); }
+      }
+      .splash-loader {
+        width: min(420px, calc(100vw - 80px));
+        margin-top: 8px;
+        opacity: 0;
+        animation: splashFadeUp 0.55s cubic-bezier(.16, 1, .3, 1) 0.7s forwards;
+      }
+      @keyframes splashFadeUp {
+        from { opacity: 0; transform: translateY(14px); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+      .splash-load-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        margin-bottom: 11px;
+        font-size: 12.5px;
+        color: #9aa8ba;
+      }
+      .splash-load-status {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        letter-spacing: 0.4px;
+      }
+      .splash-load-status::before {
+        content: "";
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #38d9a9;
+        box-shadow: 0 0 9px rgba(56, 217, 169, 0.9);
+        animation: splashDotPulse 1s ease-in-out infinite;
+      }
+      .splash-load-pct {
+        font-family: "SF Mono", Menlo, Consolas, "Cascadia Code", monospace;
+        font-size: 12px;
+        color: #5ef0c8;
+        font-variant-numeric: tabular-nums;
+        text-shadow: 0 0 12px rgba(56, 217, 169, 0.45);
+      }
+      .splash-bar {
+        position: relative;
+        height: 5px;
+        border-radius: 99px;
+        background: rgba(255, 255, 255, 0.065);
+        overflow: hidden;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.035);
+      }
+      .splash-bar-fill {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 0%;
+        border-radius: inherit;
+        background: linear-gradient(90deg, #18aa8c, #38d9a9, #5ef0c8);
+        box-shadow: 0 0 18px rgba(56, 217, 169, 0.75);
+        transition: width 0.14s linear;
+      }
+      .splash-bar-fill::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(100deg, transparent 20%, rgba(255, 255, 255, 0.55) 50%, transparent 80%);
+        background-size: 220% 100%;
+        animation: splashBarShine 1.2s linear infinite;
+      }
+      @keyframes splashBarShine {
+        from { background-position: 180% 0; }
+        to { background-position: -80% 0; }
+      }
+      .splash-tags {
+        display: flex;
+        justify-content: center;
+        gap: 16px;
+        margin-top: 17px;
+        font-family: "SF Mono", Menlo, Consolas, monospace;
+        font-size: 10.5px;
+        letter-spacing: 1.1px;
+        color: #5f6f83;
+      }
+      .splash-tags span { display: inline-flex; align-items: center; gap: 6px; }
+      .splash-tags span::before {
+        content: "";
+        width: 3px;
+        height: 3px;
+        border-radius: 50%;
+        background: currentColor;
+        opacity: 0.7;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #app-splash *, #app-splash *::before, #app-splash *::after {
+          animation-duration: 0.01ms !important;
+          animation-delay: 0ms !important;
+          animation-iteration-count: 1 !important;
+        }
+      }
+    </style>
   </head>
   <body>
+    <div id="app-splash" role="status" aria-label="AcShell 正在加载">
+      <div class="splash-aurora a1"></div>
+      <div class="splash-aurora a2"></div>
+      <div class="splash-aurora a3"></div>
+      <canvas id="splashFx" aria-hidden="true"></canvas>
+      <div class="splash-grid"></div>
+      <div class="splash-vignette"></div>
+      <div class="splash-inner">
+        <div class="splash-brand">
+          <div class="splash-mark-wrap">
+            <div class="splash-ring r1"></div>
+            <div class="splash-ring r2"></div>
+            <div class="splash-mark">
+              <svg viewBox="0 0 1024 1024" role="img" aria-label="AcShell">
+                <defs>
+                  <linearGradient id="splashBgGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0" stop-color="#121a26" />
+                    <stop offset="1" stop-color="#080b10" />
+                  </linearGradient>
+                  <linearGradient id="splashAccentGrad" gradientUnits="userSpaceOnUse" x1="0" y1="300" x2="0" y2="740">
+                    <stop offset="0" stop-color="#5ef0c8" />
+                    <stop offset="1" stop-color="#18aa8c" />
+                  </linearGradient>
+                  <filter id="splashNeonGlow" filterUnits="userSpaceOnUse" x="-100" y="-100" width="1224" height="1224">
+                    <feGaussianBlur stdDeviation="14" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
+                </defs>
+                <rect x="16" y="16" width="992" height="992" rx="210" fill="url(#splashBgGrad)" />
+                <rect x="50" y="50" width="924" height="924" rx="180" fill="none"
+                      stroke="#3cdcb9" stroke-opacity="0.55" stroke-width="8" />
+                <path class="splash-chev" d="M356 340 L556 512 L356 684" />
+                <path class="splash-cursor-line" d="M624 700 L772 700" />
+              </svg>
+            </div>
+          </div>
+          <div class="splash-brand-text">
+            <div class="splash-brand-name" aria-label="AcShell">
+              <span>A</span><span>c</span><span class="accent">S</span><span class="accent">h</span><span class="accent">e</span><span class="accent">l</span><span class="accent">l</span>
+            </div>
+            <div class="splash-brand-sub">艾壳终端</div>
+          </div>
+        </div>
+        <div class="splash-loader">
+          <div class="splash-load-head">
+            <span class="splash-load-status" id="splashStatus">正在唤醒终端引擎</span>
+            <span class="splash-load-pct" id="splashPct">0%</span>
+          </div>
+          <div class="splash-bar"><div class="splash-bar-fill" id="splashBar"></div></div>
+          <div class="splash-tags">
+            <span>SSH</span><span>SFTP</span><span>本地终端</span><span>安全连接</span>
+          </div>
+        </div>
+      </div>
+    </div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -24,8 +24,14 @@ use crate::localfs;
 
 pub const DEFAULT_BACKUP_TEMPLATE: &str = "{name}.bak.{date}";
 const VINEFLOWER_VERSION: &str = "1.12.0";
+const VINEFLOWER_SHA256: &str =
+    "753fd20d0b33ebf20c327d076e437557da0d8b42f121e1983b9cbe2b5b3e0219";
 const BACKUP_VARS: &[&str] = &["name", "date", "time", "datetime", "seq"];
 const EXPORT_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_CLASS_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SUBSET_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SUBSET_ENTRIES: usize = 4096;
+const MAX_JVM_STDERR: usize = 64 * 1024;
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -356,8 +362,11 @@ fn read_entry_limited(file: &mut zip::read::ZipFile<'_, File>, entry: &str) -> R
             size as f64 / 1_048_576.0
         );
     }
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.read_to_end(&mut bytes)
+    // 不信任 ZIP 声明的大小，限制实际读取字节数，避免伪造大小导致 OOM
+    let mut bytes = Vec::with_capacity(size.min(64 * 1024) as usize);
+    let limit = localfs::TEXT_LIMIT + 1;
+    file.take(limit)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("读取条目失败：{entry}"))?;
     if bytes.len() as u64 > localfs::TEXT_LIMIT {
         bail!(
@@ -528,23 +537,8 @@ fn create_backup(jar_path: &Path, template: &str) -> Result<PathBuf> {
 }
 
 fn replace_file(tmp: &Path, dest: &Path) -> Result<()> {
-    match fs::rename(tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            #[cfg(target_os = "windows")]
-            {
-                // Windows 上 rename 不能覆盖已存在的目标文件；备份已生成，先移除再重命名
-                fs::remove_file(dest)
-                    .with_context(|| format!("无法替换 JAR：{}", dest.display()))?;
-                return fs::rename(tmp, dest)
-                    .with_context(|| format!("无法替换 JAR：{}", dest.display()));
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                Err(first).with_context(|| format!("无法替换 JAR：{}", dest.display()))
-            }
-        }
-    }
+    localfs::atomic_replace(tmp, dest)
+        .with_context(|| format!("无法替换 JAR：{}", dest.display()))
 }
 
 pub fn save_entry(
@@ -769,9 +763,11 @@ fn extract_source_from_jar(out_jar: &Path, entry: &str, internal: &str) -> Resul
             return Ok(text.trim_start_matches('\u{feff}').to_string());
         }
     }
-    // 兜底：Vineflower 对内部类或版本化目录的输出路径可能略有差异
+    // 兜底：Vineflower 对内部类或版本化目录的输出路径可能略有差异。
+    // 仅在唯一匹配时采用，避免同名不同包的类返回错误源码。
     let simple = internal.rsplit('/').next().unwrap_or(internal);
     let base_name = format!("{}.java", simple.split('$').next().unwrap_or(simple));
+    let mut matched: Option<(String, String)> = None;
     for i in 0..archive.len() {
         let mut f = archive
             .by_index(i)
@@ -781,11 +777,17 @@ fn extract_source_from_jar(out_jar: &Path, entry: &str, internal: &str) -> Resul
         }
         let name = f.name().to_string();
         if name == base_name || name.ends_with(&format!("/{base_name}")) {
+            if matched.is_some() {
+                bail!("反编译输出了多个同名源码文件，无法确定目标：{base_name}");
+            }
             let mut text = String::new();
             f.read_to_string(&mut text)
                 .with_context(|| format!("读取反编译源码失败：{name}"))?;
-            return Ok(text.trim_start_matches('\u{feff}').to_string());
+            matched = Some((name, text));
         }
+    }
+    if let Some((_, text)) = matched {
+        return Ok(text.trim_start_matches('\u{feff}').to_string());
     }
     bail!("反编译完成但未找到源码条目（{internal}.java），该类可能包含无法还原的结构");
 }
@@ -835,9 +837,10 @@ fn write_class_subset_jar(src_jar: &Path, target_entry: &str, internal: &str, ou
     let mut writer = ZipWriter::new(out);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut count = 0usize;
+    let mut total_bytes = 0u64;
     let mut found_target = false;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| anyhow!("读取 JAR 条目失败：{e}"))?;
         if entry.is_dir() {
@@ -850,10 +853,21 @@ fn write_class_subset_jar(src_jar: &Path, target_entry: &str, internal: &str, ou
         if !is_related_class(&name, &prefix, internal) {
             continue;
         }
-        let mut data = Vec::with_capacity(entry.size() as usize);
+        if count >= MAX_SUBSET_ENTRIES {
+            bail!("相关类文件数量过多（超过 {MAX_SUBSET_ENTRIES} 个）");
+        }
+        let mut data = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
         entry
+            .take(MAX_CLASS_BYTES + 1)
             .read_to_end(&mut data)
             .with_context(|| format!("读取类文件失败：{name}"))?;
+        if data.len() as u64 > MAX_CLASS_BYTES {
+            bail!("类文件过大（超过 64 MB 安全上限）：{name}");
+        }
+        total_bytes = total_bytes.saturating_add(data.len() as u64);
+        if total_bytes > MAX_SUBSET_BYTES {
+            bail!("相关类文件总大小超过 256 MB 安全上限");
+        }
         writer
             .start_file(name, options)
             .map_err(|e| anyhow!("写入临时 JAR 失败：{e}"))?;
@@ -896,13 +910,72 @@ fn resource_root(app: &tauri::AppHandle) -> Option<PathBuf> {
     if let Ok(dir) = app.path().resource_dir() {
         candidates.push(dir);
     }
-    if let Ok(dir) = std::env::var("ACSHELL_RESOURCE_DIR") {
-        if !dir.trim().is_empty() {
-            candidates.push(PathBuf::from(dir));
+    // 环境变量与源码目录回退仅用于开发调试，发布包只信任安装目录内的资源
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(dir) = std::env::var("ACSHELL_RESOURCE_DIR") {
+            if !dir.trim().is_empty() {
+                candidates.push(PathBuf::from(dir));
+            }
+        }
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"));
+    }
+    resource_root_from_candidates(candidates)
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)
+        .with_context(|| format!("无法读取：{}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(localfs::hex(&hasher.finalize()))
+}
+
+#[cfg(windows)]
+fn ascii_short_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    extern "system" {
+        fn GetShortPathNameW(
+            lpszLongPath: *const u16,
+            lpszShortPath: *mut u16,
+            cchBuffer: u32,
+        ) -> u32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = vec![0u16; 32768];
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 || len as usize >= buf.len() {
+        return None;
+    }
+    buf.truncate(len as usize);
+    let short = std::ffi::OsString::from_wide(&buf);
+    let p = PathBuf::from(short);
+    if p.to_string_lossy().is_ascii() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn ascii_work_base(cache_dir: &Path) -> PathBuf {
+    if cfg!(windows) && !cache_dir.to_string_lossy().is_ascii() {
+        #[cfg(windows)]
+        if let Some(short) = ascii_short_path(cache_dir) {
+            return short;
         }
     }
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"));
-    resource_root_from_candidates(candidates)
+    cache_dir.to_path_buf()
 }
 
 async fn decompile_with_resources(
@@ -921,7 +994,7 @@ async fn decompile_with_resources(
     let internal = internal_class_name(entry)
         .ok_or_else(|| anyhow!("只能反编译 .class 文件：{entry}"))?;
 
-    // 缓存键使用规范路径 + 条目路径 + 条目 CRC/大小 + 反编译组件版本；
+    // 缓存键使用规范路径 + 条目路径 + 条目内容 SHA-256 + 反编译组件版本；
     // 保存 YAML 只改变 JAR 修改时间，不应导致未改动的类缓存失效。
     let key = {
         let p2 = p.clone();
@@ -930,18 +1003,33 @@ async fn decompile_with_resources(
             let file = File::open(&p2).with_context(|| format!("无法读取：{}", p2.display()))?;
             let mut archive = ZipArchive::new(file)
                 .map_err(|e| anyhow!("无法作为 JAR 打开（{}）：{e}", p2.display()))?;
-            let target = archive
+            let mut target = archive
                 .by_name(&entry2)
                 .map_err(|_| anyhow!("JAR 中不存在条目：{entry2}"))?;
+            if target.is_dir() {
+                bail!("不能反编译目录条目：{entry2}");
+            }
             let canonical = fs::canonicalize(&p2).unwrap_or_else(|_| p2.clone());
             let mut hasher = Sha256::new();
             hasher.update(canonical.to_string_lossy().as_bytes());
             hasher.update(b"\0");
             hasher.update(entry2.as_bytes());
             hasher.update(b"\0");
-            hasher.update(target.crc32().to_string().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(target.size().to_string().as_bytes());
+            let mut buf = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = target
+                    .read(&mut buf)
+                    .with_context(|| format!("读取类文件失败：{entry2}"))?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > MAX_CLASS_BYTES {
+                    bail!("类文件过大（超过 64 MB 安全上限）：{entry2}");
+                }
+                hasher.update(&buf[..n]);
+            }
             hasher.update(b"\0");
             hasher.update(VINEFLOWER_VERSION.as_bytes());
             Ok(localfs::hex(&hasher.finalize()))
@@ -953,6 +1041,15 @@ async fn decompile_with_resources(
     tokio::fs::create_dir_all(&cache_dir)
         .await
         .with_context(|| format!("无法创建缓存目录：{}", cache_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(
+            &cache_dir,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .await;
+    }
     let cache_file = cache_dir.join(format!("{key}.java"));
     if let Ok(source) = tokio::fs::read_to_string(&cache_file).await {
         return Ok(JarDecompileResult {
@@ -980,23 +1077,14 @@ async fn decompile_with_resources(
     if !vineflower.is_file() {
         bail!("内置反编译组件不完整：缺少 {}", vineflower.display());
     }
+    let actual_vf = file_sha256(&vineflower)?;
+    if !actual_vf.eq_ignore_ascii_case(VINEFLOWER_SHA256) {
+        bail!("内置反编译组件校验失败，请重新安装 AcShell");
+    }
 
     // 每次反编译使用独立的 ASCII 工作目录，并将 Vineflower 复制到工作目录内，
     // 以相对路径启动，规避 Windows 下安装路径/用户名含非 ASCII 字符时 `-jar` / 类路径的兼容问题。
-    let work_base = if cfg!(windows) && !cache_dir.to_string_lossy().is_ascii() {
-        let mut fallback = None;
-        if let Some(public) = std::env::var_os("PUBLIC") {
-            let cand = PathBuf::from(public).join("AcShell").join("cache");
-            if cand.to_string_lossy().is_ascii()
-                && tokio::fs::create_dir_all(&cand).await.is_ok()
-            {
-                fallback = Some(cand);
-            }
-        }
-        fallback.unwrap_or_else(|| cache_dir.clone())
-    } else {
-        cache_dir.clone()
-    };
+    let work_base = ascii_work_base(&cache_dir);
     let work_dir = work_base.join(format!("vf-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&work_dir)
         .await
@@ -1022,6 +1110,8 @@ async fn decompile_with_resources(
 
     let mut cmd = tokio::process::Command::new(&java);
     cmd.current_dir(&work_dir)
+        .arg("-Xmx256m")
+        .arg("-XX:MaxMetaspaceSize=128m")
         .arg("-Dfile.encoding=UTF-8")
         .arg("-Dstdout.encoding=UTF-8")
         .arg("-Dstderr.encoding=UTF-8")
@@ -1039,19 +1129,54 @@ async fn decompile_with_resources(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("无法启动内置 Java 运行时：{}", java.display()))?;
-    let output = match tokio::time::timeout(Duration::from_secs(90), child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => bail!("反编译进程执行失败：{e}"),
-        Err(_) => bail!("反编译超时（超过 90 秒），该类可能过于复杂"),
+    let stderr_task = child.stderr.take().map(|mut pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut pipe, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < MAX_JVM_STDERR {
+                            let take = (MAX_JVM_STDERR - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            buf
+        })
+    });
+    let status = match tokio::time::timeout(Duration::from_secs(90), child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            bail!("反编译进程执行失败：{e}");
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            bail!("反编译超时（超过 90 秒），该类可能过于复杂");
+        }
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_bytes = match stderr_task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let trimmed = stderr.trim();
         if trimmed.is_empty() {
-            bail!("反编译失败（Vineflower 退出码 {:?}）", output.status.code());
+            bail!("反编译失败（Vineflower 退出码 {:?}）", status.code());
         }
         let tail: String = trimmed
             .chars()
@@ -1064,7 +1189,19 @@ async fn decompile_with_resources(
         bail!("反编译失败：{tail}");
     }
     let source = extract_source_from_jar(&out_jar, entry, &internal)?;
-    let _ = tokio::fs::write(&cache_file, source.as_bytes()).await;
+    let cache_tmp = cache_dir.join(format!(
+        ".{key}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if tokio::fs::write(&cache_tmp, source.as_bytes()).await.is_ok() {
+        let tmp_for_replace = cache_tmp.clone();
+        let target_for_replace = cache_file.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            localfs::atomic_replace(&tmp_for_replace, &target_for_replace)
+        })
+        .await;
+        let _ = tokio::fs::remove_file(&cache_tmp).await;
+    }
     Ok(JarDecompileResult {
         path: p.to_string_lossy().to_string(),
         entry: entry.to_string(),

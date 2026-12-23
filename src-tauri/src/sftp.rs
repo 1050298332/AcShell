@@ -162,11 +162,11 @@ fn chunk_len(size: u64, chunk: u64, index: u64) -> u64 {
 }
 
 fn file_sig(len: u64, mtime: Option<std::time::SystemTime>) -> String {
-    let secs = mtime
+    let nanos = mtime
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{len}:{secs}")
+    format!("{len}:{nanos}")
 }
 
 fn remote_sig(meta: &FileAttributes) -> String {
@@ -433,11 +433,33 @@ async fn download_file(
     }
     tracker.report();
     if tokio::fs::try_exists(local).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_file(local).await;
+        let parent = local.parent().unwrap_or_else(|| Path::new("."));
+        let name = local
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let backup = parent.join(format!(
+            ".{name}.acshell-old-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        tokio::fs::rename(local, &backup)
+            .await
+            .with_context(|| format!("无法替换已有文件：{}", local.display()))?;
+        match tokio::fs::rename(&part, local).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(&backup).await;
+            }
+            Err(e) => {
+                let _ = tokio::fs::rename(&backup, local).await;
+                return Err(e)
+                    .with_context(|| format!("无法保存文件：{}", local.display()));
+            }
+        }
+    } else {
+        tokio::fs::rename(&part, local)
+            .await
+            .with_context(|| format!("无法保存文件：{}", local.display()))?;
     }
-    tokio::fs::rename(&part, local)
-        .await
-        .with_context(|| format!("无法保存文件：{}", local.display()))?;
     let _ = tokio::fs::remove_file(&journal_path).await;
     Ok(false)
 }
@@ -747,12 +769,30 @@ async fn upload_file(
         bail!("上传未完成，请重试续传");
     }
     tracker.report();
-    // 原子替换为目标文件；部分服务器 rename 不支持覆盖已有文件
+    // 原子替换为目标文件；部分服务器 rename 不支持覆盖已有文件。
+    // 若目标已存在，先把旧文件改名为临时备份，新文件替换成功后再删除备份，失败则恢复旧文件。
     if sftp.rename(part.clone(), remote.to_string()).await.is_err() {
-        let _ = sftp.remove_file(remote.to_string()).await;
-        sftp.rename(part.clone(), remote.to_string())
-            .await
-            .with_context(|| format!("无法保存远端文件：{remote}"))?;
+        let parent = parent_of(remote);
+        let name = basename(remote);
+        let backup = join(
+            &parent,
+            &format!(".{name}.acshell-old-{}", uuid::Uuid::new_v4().simple()),
+        );
+        let moved_old = sftp.rename(remote.to_string(), backup.clone()).await.is_ok();
+        match sftp.rename(part.clone(), remote.to_string()).await {
+            Ok(()) => {
+                if moved_old {
+                    let _ = sftp.remove_file(backup).await;
+                }
+            }
+            Err(e) => {
+                if moved_old {
+                    let _ = sftp.rename(backup, remote.to_string()).await;
+                }
+                return Err(e)
+                    .with_context(|| format!("无法保存远端文件：{remote}"));
+            }
+        }
     }
     let _ = sftp.remove_file(journal_path).await;
     Ok(false)
@@ -893,12 +933,36 @@ pub fn basename(path: &str) -> String {
         .to_string()
 }
 
+/// 将远端路径解析为绝对路径；相对路径按 SFTP 主目录展开。
+pub async fn absolute_remote(sftp: &SftpSession, path: &str) -> String {
+    let raw = path.trim();
+    if raw.starts_with('/') {
+        return norm_path(raw);
+    }
+    if let Some(home) = home(sftp).await {
+        if raw.is_empty() || raw == "." {
+            return home;
+        }
+        let joined = join(&home, raw.trim_start_matches("./"));
+        return norm_path(&joined);
+    }
+    if raw.is_empty() || raw == "." {
+        ".".to_string()
+    } else {
+        norm_path(raw)
+    }
+}
+
 #[allow(dead_code)]
 pub fn parent_of(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
     match trimmed.rfind('/') {
-        Some(0) | None => "/".to_string(),
+        Some(0) => "/".to_string(),
         Some(i) => trimmed[..i].to_string(),
+        None => ".".to_string(),
     }
 }
 
@@ -1039,7 +1103,13 @@ pub async fn unique_remote(sftp: &SftpSession, dir: &str, name: &str) -> Result<
             return Ok(candidate);
         }
     }
-    Ok(join(dir, &format!("{stem}-copy{ext}")))
+    for n in 1000..=9999 {
+        let candidate = join(dir, &format!("{stem} ({n}){ext}"));
+        if !sftp.try_exists(candidate.clone()).await.unwrap_or(false) {
+            return Ok(candidate);
+        }
+    }
+    bail!("无法生成唯一的远端文件名，请清理同名文件后重试");
 }
 
 async fn copy_sftp_file(sftp: &SftpSession, from: &str, to: &str) -> Result<()> {
@@ -1339,6 +1409,8 @@ mod tests {
         assert_eq!(parent_of("/home/user/file"), "/home/user");
         assert_eq!(parent_of("/a"), "/");
         assert_eq!(parent_of("/"), "/");
+        assert_eq!(parent_of("foo"), ".");
+        assert_eq!(parent_of("dir/foo"), "dir");
     }
 
     #[test]

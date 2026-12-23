@@ -610,7 +610,7 @@ export function SessionDialog({
                     <button className="btn sm" type="button" onClick={addForward}>
                       + 添加转发
                     </button>
-                    <span className="sd-hint">本地转发填 0 表示系统分配端口；SOCKS5 只需监听端口。</span>
+                    <span className="sd-hint">本地转发填 0 表示系统分配端口；SOCKS5 只需监听端口，且仅允许绑定本机回环地址（127.0.0.1 / ::1）。</span>
                   </div>
                 </div>
 

@@ -222,10 +222,95 @@ pub async fn create_file(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// 原子替换目标文件：Unix 使用同目录 rename，Windows 使用 MoveFileExW 覆盖。
+pub fn atomic_replace(tmp: &Path, dest: &Path) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn MoveFileExW(
+                lpExistingFileName: *const u16,
+                lpNewFileName: *const u16,
+                dwFlags: u32,
+            ) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let from: Vec<u16> = tmp
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let to: Vec<u16> = dest
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("无法替换文件：{}", dest.display()));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::rename(tmp, dest)
+            .with_context(|| format!("无法替换文件：{}", dest.display()))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn shell_open(target: &std::ffi::OsStr) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lpOperation: *const u16,
+            lpFile: *const u16,
+            lpParameters: *const u16,
+            lpDirectory: *const u16,
+            nShowCmd: i32,
+        ) -> isize;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    let file: Vec<u16> = target
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let op: Vec<u16> = "open"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc <= 32 {
+        bail!("无法打开：{}", target.to_string_lossy());
+    }
+    Ok(())
+}
+
 /// 用系统默认浏览器打开外部链接，仅允许 http / https。
 pub fn open_url(url: &str) -> Result<()> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         bail!("不支持的链接：{url}");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("链接包含不允许的字符：{url}");
     }
     #[cfg(target_os = "macos")]
     {
@@ -236,10 +321,7 @@ pub fn open_url(url: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(url)
-            .spawn()
+        shell_open(std::ffi::OsStr::new(url))
             .with_context(|| format!("无法打开链接：{url}"))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -267,11 +349,7 @@ pub fn open_with_default(path: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(&p)
-            .spawn()
-            .with_context(|| format!("无法打开：{}", p.display()))?;
+        shell_open(p.as_os_str()).with_context(|| format!("无法打开：{}", p.display()))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -400,8 +478,8 @@ pub async fn paste(sources: Vec<String>, dest_dir: &str, move_it: bool) -> Resul
             // 剪切后粘贴回原目录：无需操作
             continue;
         }
-        let target = if dest.join(&name).exists() {
-            unique_target(&dest, &name, &src)
+        let target = if path_exists(&dest.join(&name)) {
+            unique_target(&dest, &name, &src)?
         } else {
             dest.join(&name)
         };
@@ -456,18 +534,28 @@ fn push_zip_entry(
     Ok(())
 }
 
-fn unique_zip_target(parent: &Path, stem: &str) -> PathBuf {
+fn path_exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+fn unique_zip_target(parent: &Path, stem: &str) -> Result<PathBuf> {
     let first = parent.join(format!("{stem}.zip"));
-    if !first.exists() {
-        return first;
+    if !path_exists(&first) {
+        return Ok(first);
     }
     for i in 1..=999 {
         let p = parent.join(format!("{stem} ({i}).zip"));
-        if !p.exists() {
-            return p;
+        if !path_exists(&p) {
+            return Ok(p);
         }
     }
-    parent.join(format!("{stem}-archive.zip"))
+    for i in 1000..=9999 {
+        let p = parent.join(format!("{stem} ({i}).zip"));
+        if !path_exists(&p) {
+            return Ok(p);
+        }
+    }
+    bail!("无法生成唯一的压缩包文件名，请清理同名文件后重试");
 }
 
 /// 把一个或多个文件 / 目录压缩为 ZIP，默认生成在同级目录（重名自动编号）。返回最终压缩包路径。
@@ -507,39 +595,155 @@ pub fn compress_zip(paths: Vec<String>, dest: Option<String>) -> Result<String> 
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or(file_name)
             };
-            unique_zip_target(&parent, &stem)
+            unique_zip_target(&parent, &stem)?
         }
     };
-    let file = File::create(&dest_path)
-        .with_context(|| format!("无法创建压缩包：{}", dest_path.display()))?;
-    let mut zip = ZipWriter::new(file);
-    let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .unix_permissions(0o644);
-    for raw in paths {
-        let src = expand(&raw);
-        let meta = std::fs::symlink_metadata(&src)
+    // 目标路径必须位于源路径之外，且不能与任一源文件相同
+    let dest_parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dest_parent_canon = std::fs::canonicalize(dest_parent)
+        .with_context(|| format!("无法访问压缩包目录：{}", dest_parent.display()))?;
+    let dest_file_name = dest_path
+        .file_name()
+        .context("无法确定压缩包文件名")?;
+    let dest_norm = dest_parent_canon.join(dest_file_name);
+    for raw in &paths {
+        let src = expand(raw);
+        let src_meta = std::fs::symlink_metadata(&src)
             .with_context(|| format!("路径不存在：{}", src.display()))?;
-        if meta.file_type().is_symlink() {
-            continue;
+        let src_canon = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+        if src_canon == dest_norm {
+            bail!("压缩包不能覆盖源文件：{}", dest_norm.display());
         }
-        let name = src
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "file".to_string());
-        push_zip_entry(&mut zip, &src, &name, options)?;
+        if src_meta.is_dir() && dest_norm.starts_with(&src_canon) {
+            bail!(
+                "压缩包不能保存在被压缩的文件夹内部：{}",
+                dest_norm.display()
+            );
+        }
     }
-    zip.finish()
-        .context("无法完成压缩包写入（请检查磁盘空间）")?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest_path)
+        .with_context(|| format!("无法创建压缩包（目标可能已存在）：{}", dest_path.display()))?;
+    let write_result = (|| -> Result<()> {
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+        for raw in paths {
+            let src = expand(&raw);
+            let meta = std::fs::symlink_metadata(&src)
+                .with_context(|| format!("路径不存在：{}", src.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = src
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".to_string());
+            push_zip_entry(&mut zip, &src, &name, options)?;
+        }
+        zip.finish()
+            .context("无法完成压缩包写入（请检查磁盘空间）")?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(e);
+    }
     Ok(dest_path.to_string_lossy().to_string())
 }
 
-fn extract_zip_file(file: File, dest: &Path) -> Result<()> {
+const MAX_ARCHIVE_ENTRIES: usize = 50_000;
+const MAX_EXTRACT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_EXTRACT_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_COMPRESSION_RATIO: u64 = 200;
+const RATIO_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
+
+struct ExtractBudget {
+    entries: usize,
+    total: u64,
+    limit_total: u64,
+}
+
+impl ExtractBudget {
+    fn new(compressed_len: u64) -> Self {
+        let ratio_limit = compressed_len.saturating_mul(MAX_COMPRESSION_RATIO);
+        let limit_total = MAX_EXTRACT_TOTAL_BYTES.min(ratio_limit.max(RATIO_FLOOR_BYTES));
+        Self {
+            entries: 0,
+            total: 0,
+            limit_total,
+        }
+    }
+
+    fn add_entry(&mut self) -> Result<()> {
+        self.entries = self.entries.saturating_add(1);
+        if self.entries > MAX_ARCHIVE_ENTRIES {
+            bail!(
+                "压缩包条目过多（超过 {} 项），已中止解压",
+                MAX_ARCHIVE_ENTRIES
+            );
+        }
+        Ok(())
+    }
+
+    fn add_bytes(&mut self, n: u64) -> Result<()> {
+        self.total = self.total.saturating_add(n);
+        if self.total > self.limit_total {
+            bail!("解压内容超过安全上限（可能为异常压缩包），已中止解压");
+        }
+        Ok(())
+    }
+}
+
+fn copy_with_budget<R: Read, W: Write>(
+    mut reader: R,
+    writer: &mut W,
+    budget: &mut ExtractBudget,
+) -> Result<u64> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut written = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        written = written.saturating_add(n as u64);
+        if written > MAX_EXTRACT_FILE_BYTES {
+            bail!("单个解压文件超过 1 GB 安全上限，已中止解压");
+        }
+        budget.add_bytes(n as u64)?;
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(written)
+}
+
+fn extract_zip_file(file: File, dest: &Path, compressed_len: u64) -> Result<()> {
     let mut archive = ZipArchive::new(file).context("不是有效的 ZIP 压缩包")?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        bail!(
+            "压缩包条目过多（{} 项，超过 {} 项上限）",
+            archive.len(),
+            MAX_ARCHIVE_ENTRIES
+        );
+    }
+    let mut budget = ExtractBudget::new(compressed_len);
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
             .with_context(|| format!("读取 ZIP 第 {} 项失败", i + 1))?;
+        budget.add_entry()?;
+        if let Some(mode) = entry.unix_mode() {
+            // 跳过符号链接条目，避免解压出指向外部路径的链接
+            if mode & 0o170000 == 0o120000 {
+                continue;
+            }
+        }
         let Some(rel) = entry.enclosed_name() else {
             continue;
         };
@@ -553,7 +757,7 @@ fn extract_zip_file(file: File, dest: &Path) -> Result<()> {
         }
         let mut f = File::create(&out)
             .with_context(|| format!("无法写入：{}", out.display()))?;
-        std::io::copy(&mut entry, &mut f)?;
+        copy_with_budget(&mut entry, &mut f, &mut budget)?;
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -563,24 +767,116 @@ fn extract_zip_file(file: File, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn extract_tar_reader<R: Read>(reader: R, dest: &Path) -> Result<()> {
+fn extract_tar_reader<R: Read>(reader: R, dest: &Path, compressed_len: u64) -> Result<()> {
+    use std::path::Component;
     let mut archive = tar::Archive::new(reader);
-    archive.unpack(dest).context("解压 TAR 失败")?;
+    let mut budget = ExtractBudget::new(compressed_len);
+    let entries = archive.entries().context("读取 TAR 失败")?;
+    for item in entries {
+        let mut entry = item.context("解压 TAR 失败")?;
+        budget.add_entry()?;
+        let path = entry.path().context("读取 TAR 条目路径失败")?.into_owned();
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        if path.is_absolute()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            bail!("压缩包包含不安全的路径：{}", path.display());
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() {
+            // 不还原链接条目，避免链接指向解压目录之外
+            continue;
+        }
+        let out = dest.join(&path);
+        if kind.is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut f = File::create(&out)
+            .with_context(|| format!("无法写入：{}", out.display()))?;
+        copy_with_budget(&mut entry, &mut f, &mut budget)?;
+    }
     Ok(())
 }
 
-fn unique_dir_target(parent: &Path, stem: &str) -> PathBuf {
+fn unique_dir_target(parent: &Path, stem: &str) -> Result<PathBuf> {
     let first = parent.join(stem);
-    if !first.exists() {
-        return first;
+    if !path_exists(&first) {
+        return Ok(first);
     }
     for i in 1..=999 {
         let p = parent.join(format!("{stem} ({i})"));
-        if !p.exists() {
-            return p;
+        if !path_exists(&p) {
+            return Ok(p);
         }
     }
-    parent.join(format!("{stem}-extracted"))
+    for i in 1000..=9999 {
+        let p = parent.join(format!("{stem} ({i})"));
+        if !path_exists(&p) {
+            return Ok(p);
+        }
+    }
+    bail!("无法生成唯一的解压目录名，请清理同名目录后重试");
+}
+
+struct CleanupPath(PathBuf);
+
+impl Drop for CleanupPath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn merge_staging(staging: &Path, dest: &Path) -> Result<()> {
+    fn check(src: &Path, dst: &Path) -> Result<()> {
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(&from)?;
+            if meta.is_dir() {
+                if path_exists(&to) && !std::fs::symlink_metadata(&to)?.is_dir() {
+                    bail!("解压目标中存在同名文件：{}", to.display());
+                }
+                check(&from, &to)?;
+            } else if path_exists(&to) {
+                bail!("解压目标中已存在同名文件：{}", to.display());
+            }
+        }
+        Ok(())
+    }
+    fn merge(src: &Path, dst: &Path) -> Result<()> {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(&from)?;
+            if meta.is_dir() {
+                merge(&from, &to)?;
+            } else {
+                std::fs::rename(&from, &to)
+                    .with_context(|| format!("无法写入解压文件：{}", to.display()))?;
+            }
+        }
+        Ok(())
+    }
+    check(staging, dest)?;
+    merge(staging, dest)?;
+    Ok(())
 }
 
 /// 解压 zip / tar / tar.gz / tgz / gz。`dest` 为空时解压到压缩包同级的同名文件夹。
@@ -592,6 +888,7 @@ pub fn extract_archive(archive: &str, dest: Option<String>) -> Result<String> {
     if meta.is_dir() {
         bail!("只能解压文件，不能解压目录");
     }
+    let compressed_len = meta.len();
     let name = src
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -604,30 +901,59 @@ pub fn extract_archive(archive: &str, dest: Option<String>) -> Result<String> {
         .unwrap_or_else(|| PathBuf::from("."));
     let dest_dir = match dest {
         Some(d) if !d.trim().is_empty() => expand(&d),
-        _ => unique_dir_target(&parent, &archive_stem(&name)),
+        _ => unique_dir_target(&parent, &archive_stem(&name))?,
     };
-    std::fs::create_dir_all(&dest_dir)
-        .with_context(|| format!("无法创建解压目录：{}", dest_dir.display()))?;
+    if path_exists(&dest_dir) && !std::fs::metadata(&dest_dir)?.is_dir() {
+        bail!("解压目标不是目录：{}", dest_dir.display());
+    }
+    let dest_parent = dest_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dest_parent)
+        .with_context(|| format!("无法创建解压目录：{}", dest_parent.display()))?;
+    let staging = dest_parent.join(format!(
+        ".acshell-extract-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir(&staging)
+        .with_context(|| format!("无法创建临时解压目录：{}", staging.display()))?;
+    let cleanup = CleanupPath(staging.clone());
     let file = File::open(&src)
         .with_context(|| format!("无法读取压缩包：{}", src.display()))?;
-    match kind {
-        ArchiveKind::Zip => extract_zip_file(file, &dest_dir)?,
-        ArchiveKind::Tar => extract_tar_reader(file, &dest_dir)?,
-        ArchiveKind::TarGz => extract_tar_reader(GzDecoder::new(file), &dest_dir)?,
-        ArchiveKind::Gz => {
-            let out_name = archive_stem(&name);
-            let out_path = dest_dir.join(if out_name.is_empty() {
-                "decompressed".to_string()
-            } else {
-                out_name
-            });
-            let mut dec = GzDecoder::new(file);
-            let mut out = File::create(&out_path)
-                .with_context(|| format!("无法写入：{}", out_path.display()))?;
-            std::io::copy(&mut dec, &mut out)?;
-            out.flush()?;
+    let extract_result = (|| -> Result<()> {
+        match kind {
+            ArchiveKind::Zip => extract_zip_file(file, &staging, compressed_len)?,
+            ArchiveKind::Tar => extract_tar_reader(file, &staging, compressed_len)?,
+            ArchiveKind::TarGz => {
+                extract_tar_reader(GzDecoder::new(file), &staging, compressed_len)?
+            }
+            ArchiveKind::Gz => {
+                let out_name = archive_stem(&name);
+                let out_path = staging.join(if out_name.is_empty() {
+                    "decompressed".to_string()
+                } else {
+                    out_name
+                });
+                let mut budget = ExtractBudget::new(compressed_len);
+                budget.add_entry()?;
+                let mut dec = GzDecoder::new(file);
+                let mut out = File::create(&out_path)
+                    .with_context(|| format!("无法写入：{}", out_path.display()))?;
+                copy_with_budget(&mut dec, &mut out, &mut budget)?;
+                out.flush()?;
+            }
         }
+        Ok(())
+    })();
+    extract_result?;
+    if path_exists(&dest_dir) {
+        merge_staging(&staging, &dest_dir)?;
+    } else {
+        std::fs::rename(&staging, &dest_dir)
+            .with_context(|| format!("无法保存解压结果：{}", dest_dir.display()))?;
     }
+    drop(cleanup);
     Ok(dest_dir.to_string_lossy().to_string())
 }
 
@@ -656,18 +982,38 @@ async fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+const MAX_COPY_DEPTH: usize = 64;
+const MAX_COPY_ENTRIES: usize = 200_000;
+
 /// 递归复制目录或文件。dst 为完整目标路径。
-async fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
-    let meta = tokio::fs::metadata(src)
+/// 不跟随符号链接（直接跳过），并限制递归深度与条目数量，避免循环或无限复制。
+async fn copy_recursive_inner(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    count: &mut usize,
+) -> Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        bail!("目录层级过深，已中止复制：{}", src.display());
+    }
+    *count = count.saturating_add(1);
+    if *count > MAX_COPY_ENTRIES {
+        bail!("文件数量过多（超过 {} 项），已中止复制", MAX_COPY_ENTRIES);
+    }
+    let meta = tokio::fs::symlink_metadata(src)
         .await
         .with_context(|| format!("无法读取：{}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        // 跳过符号链接，避免跟随到目录外或形成递归环
+        return Ok(());
+    }
     if meta.is_dir() {
         tokio::fs::create_dir_all(dst).await?;
         let mut rd = tokio::fs::read_dir(src).await?;
         while let Some(entry) = rd.next_entry().await? {
             let child_src = entry.path();
             let child_dst = dst.join(entry.file_name());
-            Box::pin(copy_recursive(&child_src, &child_dst)).await?;
+            Box::pin(copy_recursive_inner(&child_src, &child_dst, depth + 1, count)).await?;
         }
     } else {
         copy_file(src, dst).await?;
@@ -675,15 +1021,20 @@ async fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
+    let mut count = 0usize;
+    Box::pin(copy_recursive_inner(src, dst, 0, &mut count)).await
+}
+
 /// 判断 target 是否就是 src 或位于 src 目录内部，避免递归复制自身导致无限循环。
 fn is_inside(src: &Path, target: &Path) -> bool {
     target == src || target.starts_with(src)
 }
 
-fn unique_target(dir: &Path, name: &std::ffi::OsStr, src: &Path) -> PathBuf {
+fn unique_target(dir: &Path, name: &std::ffi::OsStr, src: &Path) -> Result<PathBuf> {
     let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
+    if !path_exists(&candidate) && candidate != src {
+        return Ok(candidate);
     }
     let base = Path::new(name);
     let stem = base
@@ -696,11 +1047,17 @@ fn unique_target(dir: &Path, name: &std::ffi::OsStr, src: &Path) -> PathBuf {
         .unwrap_or_default();
     for i in 1..=999 {
         let next = dir.join(format!("{stem} ({i}){ext}"));
-        if !next.exists() && next != src {
-            return next;
+        if !path_exists(&next) && next != src {
+            return Ok(next);
         }
     }
-    dir.join(format!("{stem}-copy{ext}"))
+    for i in 1000..=9999 {
+        let next = dir.join(format!("{stem} ({i}){ext}"));
+        if !path_exists(&next) && next != src {
+            return Ok(next);
+        }
+    }
+    bail!("无法生成唯一的目标文件名，请清理同名文件后重试");
 }
 
 /// 把若干外部文件/目录复制进目标目录（重名时自动追加 (1)、(2)）。
@@ -728,8 +1085,8 @@ pub async fn import(sources: Vec<String>, dest_dir: &str) -> Result<Vec<String>>
             .file_name()
             .context("无法确定文件名")?
             .to_os_string();
-        let target = if dest.join(&name).exists() {
-            unique_target(&dest, &name, &src)
+        let target = if path_exists(&dest.join(&name)) {
+            unique_target(&dest, &name, &src)?
         } else {
             dest.join(&name)
         };
@@ -1314,6 +1671,108 @@ mod tests {
         let auto2 = extract_archive(&zip_path, None).unwrap();
         assert!(auto2.ends_with("project (2)"), "got {auto2}");
 
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zip_compress_rejects_self_and_overwrite() {
+        let dir = temp_dir("zip-safe");
+        let src = dir.join("project");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+
+        // 不能把压缩包写进被压缩目录内部
+        let inside = src.join("out.zip");
+        assert!(compress_zip(
+            vec![src.to_string_lossy().to_string()],
+            Some(inside.to_string_lossy().to_string())
+        )
+        .is_err());
+        assert!(!inside.exists());
+
+        // 目标已存在时不能覆盖
+        let existing = dir.join("existing.zip");
+        fs::write(&existing, b"keep").unwrap();
+        assert!(compress_zip(
+            vec![src.to_string_lossy().to_string()],
+            Some(existing.to_string_lossy().to_string())
+        )
+        .is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"keep");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extract_rejects_tar_traversal_and_zip_conflicts() {
+        let dir = temp_dir("extract-safe");
+
+        // TAR 中包含 ../ 路径时必须拒绝
+        let evil = dir.join("evil.tar");
+        {
+            let file = File::create(&evil).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let data = b"evil";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            let name = b"../evil.txt";
+            header.as_old_mut().name[..name.len()].copy_from_slice(name);
+            header.set_cksum();
+            builder.append(&header, &data[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let out = dir.join("tar-out");
+        assert!(extract_archive(
+            &evil.to_string_lossy(),
+            Some(out.to_string_lossy().to_string())
+        )
+        .is_err());
+        assert!(!dir.join("evil.txt").exists());
+        assert!(!out.exists());
+
+        // ZIP 解压到已有目录时，遇到同名文件必须报错且不覆盖原文件
+        let src = dir.join("project");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"new").unwrap();
+        let zip_path = compress_zip(vec![src.to_string_lossy().to_string()], None).unwrap();
+        let existing = dir.join("existing");
+        fs::create_dir_all(existing.join("project")).unwrap();
+        fs::write(existing.join("project").join("a.txt"), b"keep").unwrap();
+        assert!(extract_archive(
+            &zip_path,
+            Some(existing.to_string_lossy().to_string())
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(existing.join("project").join("a.txt")).unwrap(),
+            b"keep"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_recursive_skips_nested_symlinks() {
+        let dir = temp_dir("symlink-copy");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        let outside = dir.join("outside.txt");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("real.txt"), b"ok").unwrap();
+        fs::write(&outside, b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("link.txt")).unwrap();
+        let out = import(
+            vec![src.to_string_lossy().to_string()],
+            &dst.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        let copied = dst.join("src");
+        assert_eq!(fs::read(copied.join("real.txt")).unwrap(), b"ok");
+        assert!(!copied.join("link.txt").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

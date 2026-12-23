@@ -2276,7 +2276,7 @@ body.pointer-dragging .left-dock-resizer {
   border-top: 1px solid var(--files-line);
   background: var(--control-bg);
   max-height: 230px;
-  overflow-y: auto;
+  overflow: hidden;
   padding: 7px 10px 9px;
   display: flex;
   flex-direction: column;
@@ -2289,9 +2289,19 @@ body.pointer-dragging .left-dock-resizer {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex: 0 0 auto;
   font-size: calc(10.5px * var(--ui-scale, 1));
   color: var(--muted);
   letter-spacing: 0.3px;
+}
+
+.transfer-list-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .transfer-cap {
@@ -6614,6 +6624,7 @@ body.pointer-dragging .left-dock-resizer {
   display: flex;
   align-items: center;
   gap: 9px;
+  flex: 0 0 auto;
   padding: 10px 12px;
   border-bottom: 1px solid var(--line);
 }
@@ -6638,6 +6649,7 @@ body.pointer-dragging .left-dock-resizer {
 }
 
 .file-op-inline-body {
+  flex: 1 1 auto;
   padding: 12px;
   overflow-y: auto;
   min-height: 0;
@@ -6648,6 +6660,7 @@ body.pointer-dragging .left-dock-resizer {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+  flex: 0 0 auto;
   padding: 10px 12px;
   border-top: 1px solid var(--line);
   background: var(--control-bg);

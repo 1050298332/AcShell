@@ -22,12 +22,30 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        // 窗口默认隐藏，等首屏（内联启动动画）加载完成后再显示，避免 WebView 初始化阶段的白屏。
+        .on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                let window = webview.window();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        })
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             migrate_legacy_data(&dir);
             std::fs::create_dir_all(&dir)?;
             tighten_credentials_permissions(&dir);
             app.manage(AppState::load(dir));
+            // 兜底：页面加载异常时也确保主窗口最终可见。
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                if let Some(window) = handle.get_webview_window("main") {
+                    if !window.is_visible().unwrap_or(false) {
+                        let _ = window.show();
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

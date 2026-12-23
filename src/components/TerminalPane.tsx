@@ -286,9 +286,19 @@ export function TerminalPane({
       const top0 = sr.top - hr.top;
       const fontPx = Math.max(9, Math.min(11, (term.options.fontSize ?? 13) - 2));
       const viewportY = b.viewportY;
+      // 当前光标所在行是正在输入的当前行（或尚未写完的输出行），不显示时间戳，
+      // 避免输入期间时间一直停在提示符出现时刻造成误导。
+      const curAbs = b.baseY + b.cursorY;
+      let curStart = curAbs;
+      while (curStart > 0) {
+        const curLine = b.getLine(curStart);
+        if (!curLine || !curLine.isWrapped) break;
+        curStart--;
+      }
       let used = 0;
       for (let row = 0; row < term.rows; row++) {
         const abs = viewportY + row;
+        if (abs >= curStart && abs <= curAbs) continue;
         const ts = stampMap.get(abs + stampTrim);
         if (!ts) continue;
         const line = b.getLine(abs);
@@ -404,6 +414,16 @@ export function TerminalPane({
     const decoder = new TextDecoder("utf-8");
     let outTail = "";
     let passMode = false;
+    // 方向键 / 历史命令 / Tab 补全 / 光标移动后，lineRef 不再可靠；回车时改为读取终端缓冲区
+    let lineUnsynced = false;
+    // 当前输入行开始处的提示符快照（含颜色被过滤后的纯文本），用于从终端缓冲区安全剥离提示符，
+    // 避免自定义 / 多主题提示符导致提取出的命令行不完整而漏检风险命令。
+    let promptPrefix = "";
+    // 记录最近一次输入 / 终端输出时间，用于在读取缓冲区前等待 shell 回显追上输入
+    let lastInputAt = 0;
+    let lastOutputAt = 0;
+    let disposed = false;
+    let settleTimer = 0;
     const inspectOutput = (bytes: Uint8Array) => {
       const piece = decoder.decode(bytes, { stream: true });
       const clearAt = piece.search(/\x1b\[(?:2|3)J/);
@@ -423,16 +443,25 @@ export function TerminalPane({
       const lastLine = plain
         .slice(Math.max(plain.lastIndexOf("\n"), plain.lastIndexOf("\r")) + 1)
         .trimEnd();
-      if (!passMode && PASSWORD_PROMPT_RE.test(lastLine)) {
-        passMode = true;
-        outTail = "";
-        lineRef.current = "";
-        applyHint(null);
+      if (PASSWORD_PROMPT_RE.test(lastLine)) {
+        if (!passMode) {
+          passMode = true;
+          outTail = "";
+          lineRef.current = "";
+          lineUnsynced = false;
+          promptPrefix = "";
+          applyHint(null);
+        }
+      } else if (passMode && /[\r\n]/.test(piece) && lastLine.trim()) {
+        // 密码提示之后已出现新的输出 / 提示符，退出密码模式，
+        // 避免后续命令因残留的 passMode 跳过二次确认。
+        passMode = false;
       }
     };
 
     const offTerm = attachTerm(tab.id, {
       data: (bytes) => {
+        lastOutputAt = performance.now();
         inspectOutput(bytes);
         term.write(bytes);
       },
@@ -465,12 +494,19 @@ export function TerminalPane({
     };
 
     const writeClient = (text: string) => {
+      lastInputAt = performance.now();
       api
         .terminalWrite(tab.id, bytesToB64(new TextEncoder().encode(text)))
         .catch(() => {});
     };
 
     const refreshHint = () => {
+      // lineRef 未同步时（Tab 补全 / 历史命令 / 光标编辑）不再显示提示或做内置补全，
+      // 避免基于不完整的行内容给出错误提示或误替换真实命令行。
+      if (lineUnsynced) {
+        applyHint(null);
+        return;
+      }
       const line = lineRef.current;
       const found = computeCommandHint(line, flavorRef.current);
       if (!found) {
@@ -508,6 +544,8 @@ export function TerminalPane({
           passMode = false;
           outTail = "";
           lineRef.current = "";
+          lineUnsynced = false;
+          promptPrefix = "";
           refreshHint();
         }
         return;
@@ -516,32 +554,65 @@ export function TerminalPane({
       for (let i = 0; i < data.length; i++) {
         const ch = data[i];
         if (ch === "\x1b") {
-          // 忽略方向键 / 粘贴边界等 CSI / SS3 转义序列
-          if (i + 1 < data.length && (data[i + 1] === "[" || data[i + 1] === "O")) {
+          // 方向键 / 历史命令 / 光标移动 / 粘贴边界等转义序列
+          if (i + 1 >= data.length) {
+            lineRef.current = "";
+            lineUnsynced = true;
+            changed = true;
+            continue;
+          }
+          if (data[i + 1] === "[" || data[i + 1] === "O") {
+            const start = i;
             i += 2;
             while (i < data.length && !/[A-Za-z~]/.test(data[i])) i++;
+            const final = data[i];
+            const params = data.slice(start + 2, i);
+            // 括号粘贴的起止标记本身不改变当前行内容
+            if (final === "~" && (params === "200" || params === "201")) continue;
+            // shell 可能替换或移动了当前行内容，清空跟踪并标记需要从缓冲区读取
+            lineRef.current = "";
+            lineUnsynced = true;
+            changed = true;
+          } else {
+            // Alt+按键等单字符转义序列（如 Alt+Backspace 删除单词）
+            i++;
+            lineRef.current = "";
+            lineUnsynced = true;
+            changed = true;
           }
           continue;
         }
         if (ch === "\r" || ch === "\n") {
           lineRef.current = "";
+          lineUnsynced = false;
+          promptPrefix = "";
           changed = true;
         } else if (ch === "\x7f" || ch === "\b") {
-          lineRef.current = lineRef.current.slice(0, -1);
+          if (!lineUnsynced) lineRef.current = lineRef.current.slice(0, -1);
           changed = true;
         } else if (ch === "\x03" || ch === "\x15") {
           lineRef.current = "";
+          lineUnsynced = false;
+          promptPrefix = "";
           changed = true;
         } else if (ch === "\x17") {
-          lineRef.current = lineRef.current.replace(/\S+\s*$/, "");
+          // Ctrl+W 的删词规则依赖 shell 设置，统一改为从缓冲区读取
+          lineRef.current = "";
+          lineUnsynced = true;
           changed = true;
         } else if (ch === "\t") {
-          // 未触发内置提示时 Tab 交给远端 shell 自己的补全；
-          // 补全内容不会进入 lineRef，继续保留提示框会一直挡住终端，直接隐藏。
+          // Tab 交给远端 shell 补全；补全结果不会进入 lineRef，
+          // 清空跟踪并标记未同步，避免后续风险确认展示不完整的命令。
           applyHint(null);
+          lineRef.current = "";
+          lineUnsynced = true;
+          changed = true;
         } else if (ch.charCodeAt(0) < 32) {
-          // 其他控制字符不影响当前行跟踪
-        } else {
+          // 其他控制字符（Ctrl+A / Ctrl+E / Ctrl+K / Ctrl+R 等）可能移动光标或编辑当前行
+          lineRef.current = "";
+          lineUnsynced = true;
+          changed = true;
+        } else if (!lineUnsynced) {
           lineRef.current += ch;
           changed = true;
         }
@@ -550,6 +621,8 @@ export function TerminalPane({
     };
 
     const completeCommand = (name: string) => {
+      // 当前行未同步时不能按 lineRef 发送退格，否则会破坏 shell 中真实的命令行
+      if (lineUnsynced) return;
       const current = lineRef.current;
       if (current.includes(" ")) return;
       const target = `${name} `;
@@ -561,49 +634,177 @@ export function TerminalPane({
     };
     completeRef.current = completeCommand;
 
-    // 当前终端光标所在行的输入内容（用于识别上下键调出的历史命令）
-    const readBufferInput = () => {
+    // 在开始输入当前行前记录提示符文本；之后从终端缓冲区读取命令行时优先按精确提示符剥离。
+    const capturePromptPrefix = () => {
+      if (promptPrefix) return;
+      try {
+        const buf = term.buffer.active;
+        if (buf.type !== "normal") return;
+        const curRow = buf.baseY + buf.cursorY;
+        if (curRow < 0) return;
+        let startRow = curRow;
+        while (startRow > 0) {
+          const line = buf.getLine(startRow);
+          if (!line || !line.isWrapped) break;
+          startRow--;
+        }
+        let text = "";
+        for (let r = startRow; r <= curRow; r++) {
+          const line = buf.getLine(r);
+          if (!line) continue;
+          if (r === curRow) {
+            const cx = Math.max(0, buf.cursorX);
+            text += line.translateToString(false, 0, cx);
+          } else {
+            text += line.translateToString(false);
+          }
+        }
+        promptPrefix = text;
+      } catch {
+        /* ignore */
+      }
+    };
+
+    // 当前终端光标所在逻辑行的完整文本（含自动折行）
+    const readBufferLine = (insertText = "") => {
       try {
         const buf = term.buffer.active;
         if (buf.type !== "normal") return "";
-        const line = buf.getLine(buf.baseY + buf.cursorY);
-        if (!line) return "";
-        const text = line.translateToString(false, 0, Math.max(0, buf.cursorX));
-        return stripShellPrompt(text);
+        const curRow = buf.baseY + buf.cursorY;
+        if (curRow < 0) return "";
+        const curLine = buf.getLine(curRow);
+        if (!curLine) return "";
+        // 读取整条逻辑行（含自动折行），而不是只读到光标位置：
+        // 光标左移后按回车执行的仍是整行命令。
+        let startRow = curRow;
+        while (startRow > 0) {
+          const line = buf.getLine(startRow);
+          if (!line || !line.isWrapped) break;
+          startRow--;
+        }
+        let endRow = curRow;
+        while (endRow + 1 < buf.length) {
+          const next = buf.getLine(endRow + 1);
+          if (!next || !next.isWrapped) break;
+          endRow++;
+        }
+        let full = "";
+        let cursorOffset = 0;
+        const cols = term.cols;
+        for (let r = startRow; r <= endRow; r++) {
+          const line = buf.getLine(r);
+          if (!line) continue;
+          if (r === curRow) {
+            const cx = Math.max(0, Math.min(buf.cursorX, cols));
+            // 光标所在行按光标位置拆分，保留光标前的尾随空格，同时避免把右侧空白补进命令
+            const before = line.translateToString(false, 0, cx);
+            const after = line.translateToString(true, cx, cols);
+            cursorOffset = full.length + before.length;
+            full += before + after;
+          } else {
+            full += line.translateToString(r === endRow);
+          }
+        }
+        if (insertText) {
+          const at = Math.max(0, Math.min(cursorOffset, full.length));
+          full = full.slice(0, at) + insertText + full.slice(at);
+        }
+        return full;
       } catch {
         return "";
       }
     };
 
-    // 模拟应用 input 后实际会执行的各行命令（回车 / 粘贴多行），保持与 trackLine 相同的光标规则
-    const collectExecutedLines = (data: string): string[] => {
-      const executed: string[] = [];
-      let temp = lineRef.current;
+    // 当前终端光标所在逻辑行的输入内容（用于识别 Tab 补全 / 上下键历史 / 光标移动后的输入）
+    const readBufferInput = (insertText = "") => {
+      const full = readBufferLine(insertText);
+      if (!full) return "";
+      let s = full;
+      if (promptPrefix) {
+        if (s.startsWith(promptPrefix)) {
+          s = s.slice(promptPrefix.length);
+        } else {
+          const trimmedPrompt = promptPrefix.replace(/\s+$/, "");
+          if (trimmedPrompt && s.startsWith(trimmedPrompt)) {
+            s = s.slice(trimmedPrompt.length);
+          }
+        }
+      }
+      return stripShellPrompt(s);
+    };
+
+    // 缓冲区提取出的命令行再做风险分析；提示符识别失败的兜底见下。
+    const analyzeBufferCommand = (command: string) => {
+      const direct = analyzeCommandRisk(command);
+      if (direct) return { command, risk: direct };
+      // 极少数自定义提示符无法被 stripShellPrompt 识别时，首 token 往往明显像提示符
+      // （含 @、提示符符号或 PS 等）；逐个尝试其后缀，宁可误报也不能漏掉高风险命令。
+      const tokens = command.split(/\s+/).filter(Boolean);
+      const first = tokens[0] ?? "";
+      const promptLike =
+        first.includes("@") ||
+        /^[➜❯λ✔✗]+$/.test(first) ||
+        /[$#%>]$/.test(first) ||
+        /^(?:ps|cmd)$/i.test(first);
+      if (promptLike && tokens.length > 1) {
+        for (let i = 1; i < tokens.length; i++) {
+          const candidate = tokens.slice(i).join(" ");
+          const risk = analyzeCommandRisk(candidate);
+          if (risk) return { command: candidate, risk };
+        }
+      }
+      return { command, risk: null };
+    };
+
+    // 模拟应用 input 后实际会执行的各行命令（回车 / 粘贴多行），保持与 trackLine 相同的规则
+    const collectExecutedLines = (
+      data: string,
+    ): { text: string; synced: boolean }[] => {
+      const executed: { text: string; synced: boolean }[] = [];
+      let synced = !lineUnsynced;
+      let text = synced ? lineRef.current : "";
       for (let i = 0; i < data.length; i++) {
         const ch = data[i];
         if (ch === "\x1b") {
-          if (i + 1 < data.length && (data[i + 1] === "[" || data[i + 1] === "O")) {
+          if (i + 1 >= data.length) {
+            text = "";
+            synced = false;
+            continue;
+          }
+          if (data[i + 1] === "[" || data[i + 1] === "O") {
+            const start = i;
             i += 2;
             while (i < data.length && !/[A-Za-z~]/.test(data[i])) i++;
-            // 上下键切换历史命令时，shell 会替换当前行；清空跟踪内容，
-            // 回车时再由终端缓冲区读取真实命令行。
-            if (data[i] === "A" || data[i] === "B") temp = "";
+            const final = data[i];
+            const params = data.slice(start + 2, i);
+            if (final === "~" && (params === "200" || params === "201")) continue;
+            // 上下键切换历史命令、移动光标或其它编辑序列：当前行需要从终端缓冲区读取
+            text = "";
+            synced = false;
+          } else {
+            i++;
+            text = "";
+            synced = false;
           }
           continue;
         }
         if (ch === "\r" || ch === "\n") {
-          executed.push(temp);
-          temp = "";
+          executed.push({ text, synced });
+          text = "";
+          synced = true;
         } else if (ch === "\x7f" || ch === "\b") {
-          temp = temp.slice(0, -1);
+          if (synced) text = text.slice(0, -1);
         } else if (ch === "\x03" || ch === "\x15") {
-          temp = "";
-        } else if (ch === "\x17") {
-          temp = temp.replace(/\S+\s*$/, "");
-        } else if (ch === "\t" || ch.charCodeAt(0) < 32) {
-          // ignore
+          text = "";
+          synced = true;
+        } else if (ch === "\x17" || ch === "\t") {
+          text = "";
+          synced = false;
+        } else if (ch.charCodeAt(0) < 32) {
+          text = "";
+          synced = false;
         } else {
-          temp += ch;
+          text += ch;
         }
       }
       return executed;
@@ -612,25 +813,57 @@ export function TerminalPane({
     const detectRisk = (data: string): CommandRiskResult | null => {
       if (passMode) return null;
       const executed = collectExecutedLines(data);
-      for (const line of executed) {
-        const command = stripShellPrompt(line.trim());
-        if (!command) {
-          // 当前行没有可跟踪的输入（例如上下键调出历史命令），
-          // 回车时从终端缓冲区读取光标所在行的真实命令。
-          const buffered = readBufferInput();
-          if (buffered) {
-            const risk = analyzeCommandRisk(buffered);
-            if (risk) return risk;
+      const lines: string[] = [];
+      const risks: CommandRiskResult[] = [];
+      for (let idx = 0; idx < executed.length; idx++) {
+        const entry = executed[idx];
+        let command = "";
+        let risk: CommandRiskResult | null = null;
+        if (entry.synced) {
+          command = stripShellPrompt(entry.text.trim());
+          if (command) risk = analyzeCommandRisk(command);
+        } else if (idx === 0) {
+          // Tab 补全 / 历史命令 / 光标编辑后，当前行以终端缓冲区中的真实命令为准；
+          // 若同一批数据里还输入了新文本，按光标位置合并到缓冲区当前行。
+          command = readBufferInput(entry.text).trim();
+          if (command) {
+            const analyzed = analyzeBufferCommand(command);
+            command = analyzed.command;
+            risk = analyzed.risk;
           }
-          continue;
+        } else {
+          command = stripShellPrompt(entry.text.trim());
+          if (command) risk = analyzeCommandRisk(command);
         }
-        const risk = analyzeCommandRisk(command);
-        if (risk) return risk;
+        if (!command) continue;
+        lines.push(command);
+        if (risk) risks.push(risk);
       }
-      return null;
+      if (risks.length === 0) return null;
+      if (risks.length === 1 && lines.length <= 1) return risks[0];
+      // 多行粘贴时汇总所有风险，并展示完整待发送命令，避免确认首条却执行后续未展示命令
+      const findings: CommandRiskResult["findings"] = [];
+      const seen = new Set<string>();
+      let level: CommandRiskResult["level"] = "medium";
+      for (const risk of risks) {
+        if (risk.level === "high") level = "high";
+        for (const f of risk.findings) {
+          const key = `${f.title}|${f.detail}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          findings.push(f);
+        }
+      }
+      return {
+        level,
+        command: lines.join("\n"),
+        findings,
+      };
     };
 
     let pendingRiskData: string | null = null;
+    let deferredData: string | null = null;
+    const deferredQueue: string[] = [];
     const showRiskPrompt = (risk: CommandRiskResult, data: string) => {
       pendingRiskData = data;
       riskOpenRef.current = true;
@@ -667,26 +900,109 @@ export function TerminalPane({
       setRiskPrompt(risk);
     };
 
-    const dispData = term.onData((data) => {
-      if (riskOpenRef.current) return;
+    // 等待终端回显追上最近一次输入，避免 Tab 补全 / 历史命令的缓冲区内容滞后导致确认框显示旧命令；
+    // 返回 false 表示超时仍无法确认缓冲区已同步，调用方必须走安全确认而不是直接发送回车。
+    const settleBuffer = () =>
+      new Promise<boolean>((resolve) => {
+        const started = performance.now();
+        const quiet = 35;
+        const maxWait = 1500;
+        const tick = () => {
+          if (disposed) {
+            resolve(false);
+            return;
+          }
+          const now = performance.now();
+          const elapsed = now - started;
+          const caughtUp = lastOutputAt >= lastInputAt;
+          const quietOk = now - Math.max(lastOutputAt, lastInputAt) >= quiet;
+          if (caughtUp && quietOk) {
+            resolve(true);
+            return;
+          }
+          if (elapsed >= maxWait) {
+            resolve(false);
+            return;
+          }
+          settleTimer = window.setTimeout(tick, 8);
+        };
+        tick();
+      });
+
+    const submitInput = (data: string) => {
+      if (riskOpenRef.current || disposed) return;
+      if (deferredData !== null) {
+        deferredQueue.push(data);
+        return;
+      }
+      if (lineRef.current === "" && !lineUnsynced) capturePromptPrefix();
+      if (lineUnsynced && /[\r\n]/.test(data)) {
+        deferredData = data;
+        const held = data;
+        void settleBuffer().then((settled) => {
+          if (disposed || deferredData !== held) return;
+          deferredData = null;
+          if (riskOpenRef.current) {
+            deferredQueue.length = 0;
+            return;
+          }
+          if (!settled) {
+            // 终端未回显最近输入时不能猜测命令行，更不能用回车直接执行；
+            // 弹出安全确认，由用户确认后才能继续。
+            deferredQueue.length = 0;
+            const visible = readBufferInput().trim();
+            showRiskPrompt(
+              {
+                level: "high",
+                command: visible || "（终端尚未回显当前命令）",
+                findings: [
+                  {
+                    level: "high",
+                    title: "无法确认当前命令内容",
+                    detail:
+                      "终端尚未回显最近输入，AcShell 已暂停发送回车。请先确认终端中显示的完整命令，再选择是否执行。",
+                  },
+                ],
+              },
+              held,
+            );
+            return;
+          }
+          const risk = detectRisk(held);
+          if (risk) {
+            deferredQueue.length = 0;
+            showRiskPrompt(risk, held);
+            return;
+          }
+          if (/[\r\n]/.test(held)) markInputExecuted();
+          trackLine(held);
+          writeClient(held);
+          const queued = deferredQueue.splice(0);
+          for (const item of queued) submitInput(item);
+        });
+        return;
+      }
       const risk = detectRisk(data);
       if (risk) {
+        deferredQueue.length = 0;
         showRiskPrompt(risk, data);
         return;
       }
       if (/[\r\n]/.test(data)) markInputExecuted();
       trackLine(data);
       writeClient(data);
+    };
+
+    const dispData = term.onData((data) => {
+      submitInput(data);
     });
 
-    // 从「常用命令速查」插入命令文本（不自动执行）
+    // 从「常用命令速查」插入命令文本（不自动执行）；同样经过风险检测，防止片段内换行绕过确认
     const onInsert = (ev: Event) => {
       const detail = (ev as CustomEvent<{ termId: string; text: string }>).detail;
       if (!detail || detail.termId !== tab.id || !detail.text) return;
-      if (riskOpenRef.current) return;
-      writeClient(detail.text);
-      lineRef.current += detail.text;
-      refreshHint();
+      if (riskOpenRef.current || deferredData !== null) return;
+      submitInput(detail.text);
       term.focus();
     };
     window.addEventListener("acshell:terminal-insert", onInsert);
@@ -767,6 +1083,8 @@ export function TerminalPane({
       });
 
     return () => {
+      disposed = true;
+      window.clearTimeout(settleTimer);
       window.removeEventListener("acshell:terminal-insert", onInsert);
       window.removeEventListener(TERM_FONT_EVENT, onFont);
       window.removeEventListener(TERM_STAMP_EVENT, onStampPref);
