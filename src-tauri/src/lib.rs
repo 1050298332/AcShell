@@ -3,6 +3,7 @@ pub mod forward;
 pub mod jar;
 pub mod localfs;
 pub mod model;
+pub mod motd;
 pub mod pty;
 pub mod rdp;
 pub mod secrets;
@@ -13,6 +14,7 @@ pub mod sshconfig;
 mod state;
 mod store;
 pub mod vnc;
+pub mod x11;
 
 use tauri::Manager;
 
@@ -126,9 +128,23 @@ pub fn run() {
             jar::jar_save_entry,
             jar::jar_export_text,
             jar::jar_decompile_class,
+            x11::x11_status,
+            x11::x11_start,
+            x11::x11_stop,
+            x11::x11_test,
         ])
-        .run(tauri::generate_context!())
-        .expect("AcShell 启动失败");
+        .build(tauri::generate_context!())
+        .expect("AcShell 启动失败")
+        .run(|app_handle, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+            ) {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.x11.lock().unwrap().stop_silent();
+                }
+            }
+        });
 }
 
 

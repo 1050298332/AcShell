@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -23,6 +23,8 @@ const CHUNK: usize = 128 * 1024;
 const PART_CHUNK: u64 = 4 * 1024 * 1024;
 /// 单文件并发传输流数量
 const TRANSFER_PARALLEL: usize = 4;
+/// 块内进度落盘的间隔字节数，缩短取消 / 断网时的回退范围
+const PARTIAL_FLUSH_STEP: u64 = 1024 * 1024;
 
 pub async fn home(sftp: &SftpSession) -> Option<String> {
     sftp.canonicalize(".".to_string())
@@ -109,16 +111,19 @@ impl<'a> ParProgress<'a> {
         self.report();
     }
 
-    fn finish_chunk(&self, worker: usize, n: u64) {
+    fn commit_bytes(&self, worker: usize, n: u64) {
         self.slots[worker].store(0, Ordering::Relaxed);
         self.completed.fetch_add(n, Ordering::Relaxed);
         self.report();
     }
 
-    fn abort_chunk(&self, worker: usize) {
-        self.slots[worker].store(0, Ordering::Relaxed);
-        self.report();
-    }
+}
+
+/// 尚未传完的块已落盘的前缀字节数。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct PartialChunk {
+    idx: u64,
+    bytes: u64,
 }
 
 /// 分块传输的断点记录（下载存本机 `.name.acshell-part.json`，上传存远端同目录）。
@@ -130,6 +135,9 @@ struct PartJournal {
     /// 源文件大小 + 修改时间，源变化时自动重新传输
     sig: String,
     done: Vec<u64>,
+    /// 未完成块内已可靠写入的前缀进度（块内字节数）
+    #[serde(default)]
+    partial: Vec<PartialChunk>,
 }
 
 impl PartJournal {
@@ -140,6 +148,7 @@ impl PartJournal {
             size,
             sig,
             done: Vec::new(),
+            partial: Vec::new(),
         }
     }
 
@@ -233,7 +242,65 @@ fn load_done_chunks(j: &PartJournal, size: u64) -> Vec<u64> {
     done
 }
 
+/// 读出未完成块内已可靠写入的前缀字节数（同块取最大值，忽略已完成 / 越界记录）。
+fn load_partial_chunks(
+    j: &PartJournal,
+    done_set: &HashSet<u64>,
+    size: u64,
+) -> Vec<(u64, u64)> {
+    let total = chunk_count(size, PART_CHUNK);
+    let mut map: BTreeMap<u64, u64> = BTreeMap::new();
+    for partial in &j.partial {
+        if partial.idx >= total || done_set.contains(&partial.idx) {
+            continue;
+        }
+        let len = chunk_len(size, PART_CHUNK, partial.idx);
+        if partial.bytes == 0 || partial.bytes >= len {
+            continue;
+        }
+        let slot = map.entry(partial.idx).or_insert(0);
+        if partial.bytes > *slot {
+            *slot = partial.bytes;
+        }
+    }
+    map.into_iter().collect()
+}
+
+fn mark_done_in_journal(j: &mut PartJournal, idx: u64) {
+    j.partial.retain(|p| p.idx != idx);
+    j.done.push(idx);
+}
+
+fn mark_partial_in_journal(j: &mut PartJournal, idx: u64, bytes: u64, len: u64) {
+    j.partial.retain(|p| p.idx != idx);
+    if bytes > 0 && bytes < len {
+        j.partial.push(PartialChunk { idx, bytes });
+    }
+}
+
+async fn persist_local_journal(
+    path: &Path,
+    journal: &StdMutex<PartJournal>,
+    lock: &tokio::sync::Mutex<()>,
+) {
+    let _guard = lock.lock().await;
+    let snapshot = journal.lock().unwrap().clone();
+    let _ = write_local_journal(path, &snapshot).await;
+}
+
+async fn persist_remote_journal(
+    sftp: &SftpSession,
+    path: &str,
+    journal: &StdMutex<PartJournal>,
+    lock: &tokio::sync::Mutex<()>,
+) {
+    let _guard = lock.lock().await;
+    let snapshot = journal.lock().unwrap().clone();
+    let _ = write_remote_journal(sftp, path, &snapshot).await;
+}
+
 /// 多流并发下载单个文件，支持断点续传（`.acshell-part` + `.acshell-part.json`）。
+/// 块内进度也会周期性落盘，取消或断网后从已写入位置继续。
 /// 返回是否被取消。
 async fn download_file(
     sftp: &Arc<SftpSession>,
@@ -257,11 +324,14 @@ async fn download_file(
     let journal_path = local_journal_path(local);
 
     let mut journal_done: Vec<u64> = Vec::new();
+    let mut journal_partial: Vec<(u64, u64)> = Vec::new();
     let mut resumed = false;
     if let Ok(raw) = tokio::fs::read_to_string(&journal_path).await {
         if let Ok(j) = serde_json::from_str::<PartJournal>(&raw) {
             if j.valid(size, &sig) && tokio::fs::try_exists(&part).await.unwrap_or(false) {
                 journal_done = load_done_chunks(&j, size);
+                let done_set: HashSet<u64> = journal_done.iter().copied().collect();
+                journal_partial = load_partial_chunks(&j, &done_set, size);
                 resumed = true;
             }
         }
@@ -287,8 +357,11 @@ async fn download_file(
     let initial_done: u64 = journal_done
         .iter()
         .map(|&i| chunk_len(size, PART_CHUNK, i))
-        .sum();
+        .sum::<u64>()
+        + journal_partial.iter().map(|&(_, bytes)| bytes).sum::<u64>();
     let done_set: HashSet<u64> = journal_done.iter().copied().collect();
+    let partial_map: std::collections::HashMap<u64, u64> =
+        journal_partial.iter().copied().collect();
     let queue: VecDeque<u64> = (0..total_chunks)
         .filter(|i| !done_set.contains(i))
         .collect();
@@ -299,6 +372,10 @@ async fn download_file(
         size,
         sig,
         done: journal_done,
+        partial: journal_partial
+            .iter()
+            .map(|&(idx, bytes)| PartialChunk { idx, bytes })
+            .collect(),
     });
     let journal_lock = tokio::sync::Mutex::new(());
 
@@ -316,6 +393,7 @@ async fn download_file(
         .map(|worker| -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
             let abort = &abort;
             let queue = &queue;
+            let partial_map = &partial_map;
             let tracker = &tracker;
             let journal = &journal;
             let journal_lock = &journal_lock;
@@ -336,7 +414,11 @@ async fn download_file(
                     if len == 0 {
                         continue;
                     }
-                    let result: Result<()> = async {
+                    let start_in_chunk = partial_map.get(&idx).copied().unwrap_or(0).min(len);
+                    let start = offset + start_in_chunk;
+                    let mut written = start_in_chunk;
+                    let mut last_persist = written;
+                    let result: Result<bool> = async {
                         if src.is_none() {
                             src = Some(
                                 sftp.open(remote.to_string())
@@ -356,51 +438,94 @@ async fn download_file(
                         }
                         let src = src.as_mut().unwrap();
                         let dst = dst.as_mut().unwrap();
-                        src.seek(std::io::SeekFrom::Start(offset)).await?;
-                        dst.seek(std::io::SeekFrom::Start(offset)).await?;
-                        let mut remaining = len;
+                        src.seek(std::io::SeekFrom::Start(start)).await?;
+                        dst.seek(std::io::SeekFrom::Start(start)).await?;
                         let mut buf = vec![0u8; CHUNK];
-                        while remaining > 0 {
+                        let mut io_err: Option<anyhow::Error> = None;
+                        while written < len {
                             if is_cancelled(cancel) || abort.load(Ordering::Relaxed) {
-                                bail!("__abort__");
+                                break;
                             }
-                            let want = remaining.min(CHUNK as u64) as usize;
-                            let n = src.read(&mut buf[..want]).await?;
-                            if n == 0 {
-                                bail!(
-                                    "远端文件读取提前结束（偏移 {}）",
-                                    offset + len - remaining
-                                );
+                            let want = (len - written).min(CHUNK as u64) as usize;
+                            match src.read(&mut buf[..want]).await {
+                                Ok(0) => {
+                                    io_err = Some(anyhow::anyhow!(
+                                        "远端文件读取提前结束（偏移 {}）",
+                                        offset + written
+                                    ));
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if let Err(e) = dst.write_all(&buf[..n]).await {
+                                        io_err = Some(e.into());
+                                        break;
+                                    }
+                                    written += n as u64;
+                                    tracker.add_inflight(worker, n as u64);
+                                    if written < len
+                                        && written.saturating_sub(last_persist)
+                                            >= PARTIAL_FLUSH_STEP
+                                    {
+                                        if let Err(e) = dst.flush().await {
+                                            io_err = Some(e.into());
+                                            break;
+                                        }
+                                        {
+                                            let mut j = journal.lock().unwrap();
+                                            mark_partial_in_journal(
+                                                &mut j, idx, written, len,
+                                            );
+                                        }
+                                        persist_local_journal(
+                                            &journal_path,
+                                            journal,
+                                            journal_lock,
+                                        )
+                                        .await;
+                                        last_persist = written;
+                                    }
+                                }
+                                Err(e) => {
+                                    io_err = Some(e.into());
+                                    break;
+                                }
                             }
-                            dst.write_all(&buf[..n]).await?;
-                            remaining -= n as u64;
-                            tracker.add_inflight(worker, n as u64);
                         }
-                        dst.flush().await?;
-                        Ok(())
+                        if written < len {
+                            if written > 0 && dst.flush().await.is_ok() {
+                                {
+                                    let mut j = journal.lock().unwrap();
+                                    mark_partial_in_journal(&mut j, idx, written, len);
+                                }
+                                persist_local_journal(&journal_path, journal, journal_lock)
+                                    .await;
+                            }
+                        } else {
+                            dst.flush().await?;
+                        }
+                        if let Some(e) = io_err {
+                            return Err(e);
+                        }
+                        Ok(written == len)
                     }
                     .await;
+                    let delta = written.saturating_sub(start_in_chunk);
+                    tracker.commit_bytes(worker, delta);
                     match result {
-                        Ok(()) => {
-                            tracker.finish_chunk(worker, len);
+                        Ok(true) => {
                             {
-                                journal.lock().unwrap().done.push(idx);
+                                let mut j = journal.lock().unwrap();
+                                mark_done_in_journal(&mut j, idx);
                             }
-                            let _guard = journal_lock.lock().await;
-                            let snapshot = journal.lock().unwrap().clone();
-                            let _ = write_local_journal(&journal_path, &snapshot).await;
+                            persist_local_journal(&journal_path, journal, journal_lock).await;
                         }
+                        Ok(false) => break,
                         Err(e) => {
-                            tracker.abort_chunk(worker);
-                            if is_cancelled(cancel)
-                                || abort.load(Ordering::Relaxed)
-                                || e.to_string() == "__abort__"
-                            {
-                                // 取消 / 其它流失败：保留断点文件等待续传
-                            } else {
-                                abort.store(true, Ordering::Relaxed);
-                                return Err(e);
+                            if is_cancelled(cancel) || abort.load(Ordering::Relaxed) {
+                                break;
                             }
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e);
                         }
                     }
                 }
@@ -579,6 +704,7 @@ pub async fn download(
 }
 
 /// 多流并发上传单个文件，支持断点续传（远端 `.name.acshell-part` + 记录文件）。
+/// 块内进度也会周期性落盘，取消或断网后从已写入位置继续。
 async fn upload_file(
     sftp: &Arc<SftpSession>,
     local: &Path,
@@ -597,6 +723,7 @@ async fn upload_file(
     let journal_path = remote_journal_path(remote);
 
     let mut journal_done: Vec<u64> = Vec::new();
+    let mut journal_partial: Vec<(u64, u64)> = Vec::new();
     let mut resumed = false;
     if sftp.try_exists(journal_path.clone()).await.unwrap_or(false) {
         if let Ok(raw) = sftp.read(journal_path.clone()).await {
@@ -605,6 +732,8 @@ async fn upload_file(
                     && sftp.try_exists(part.clone()).await.unwrap_or(false)
                 {
                     journal_done = load_done_chunks(&j, size);
+                    let done_set: HashSet<u64> = journal_done.iter().copied().collect();
+                    journal_partial = load_partial_chunks(&j, &done_set, size);
                     resumed = true;
                 }
             }
@@ -628,8 +757,11 @@ async fn upload_file(
     let initial_done: u64 = journal_done
         .iter()
         .map(|&i| chunk_len(size, PART_CHUNK, i))
-        .sum();
+        .sum::<u64>()
+        + journal_partial.iter().map(|&(_, bytes)| bytes).sum::<u64>();
     let done_set: HashSet<u64> = journal_done.iter().copied().collect();
+    let partial_map: std::collections::HashMap<u64, u64> =
+        journal_partial.iter().copied().collect();
     let queue: VecDeque<u64> = (0..total_chunks)
         .filter(|i| !done_set.contains(i))
         .collect();
@@ -640,6 +772,10 @@ async fn upload_file(
         size,
         sig,
         done: journal_done,
+        partial: journal_partial
+            .iter()
+            .map(|&(idx, bytes)| PartialChunk { idx, bytes })
+            .collect(),
     });
     let journal_lock = tokio::sync::Mutex::new(());
 
@@ -657,6 +793,7 @@ async fn upload_file(
         .map(|worker| -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
             let abort = &abort;
             let queue = &queue;
+            let partial_map = &partial_map;
             let tracker = &tracker;
             let journal = &journal;
             let journal_lock = &journal_lock;
@@ -676,7 +813,11 @@ async fn upload_file(
                     if len == 0 {
                         continue;
                     }
-                    let result: Result<()> = async {
+                    let start_in_chunk = partial_map.get(&idx).copied().unwrap_or(0).min(len);
+                    let start = offset + start_in_chunk;
+                    let mut written = start_in_chunk;
+                    let mut last_persist = written;
+                    let result: Result<bool> = async {
                         if src.is_none() {
                             src = Some(
                                 tokio::fs::File::open(local)
@@ -687,7 +828,7 @@ async fn upload_file(
                             );
                         }
                         let src = src.as_mut().unwrap();
-                        src.seek(std::io::SeekFrom::Start(offset)).await?;
+                        src.seek(std::io::SeekFrom::Start(start)).await?;
                         // 每个块单独打开远端句柄，写完 close 确保服务端确认后再记断点
                         let mut dst = sftp
                             .open_with_flags(
@@ -696,51 +837,105 @@ async fn upload_file(
                             )
                             .await
                             .with_context(|| format!("无法写入远端：{part}"))?;
-                        dst.seek(std::io::SeekFrom::Start(offset)).await?;
-                        let mut remaining = len;
+                        dst.seek(std::io::SeekFrom::Start(start)).await?;
                         let mut buf = vec![0u8; CHUNK];
-                        while remaining > 0 {
+                        let mut io_err: Option<anyhow::Error> = None;
+                        while written < len {
                             if is_cancelled(cancel) || abort.load(Ordering::Relaxed) {
-                                bail!("__abort__");
+                                break;
                             }
-                            let want = remaining.min(CHUNK as u64) as usize;
-                            let n = src.read(&mut buf[..want]).await?;
-                            if n == 0 {
-                                bail!(
-                                    "本地文件读取提前结束（偏移 {}）",
-                                    offset + len - remaining
-                                );
+                            let want = (len - written).min(CHUNK as u64) as usize;
+                            match src.read(&mut buf[..want]).await {
+                                Ok(0) => {
+                                    io_err = Some(anyhow::anyhow!(
+                                        "本地文件读取提前结束（偏移 {}）",
+                                        offset + written
+                                    ));
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if let Err(e) = dst.write_all(&buf[..n]).await {
+                                        io_err = Some(e.into());
+                                        break;
+                                    }
+                                    written += n as u64;
+                                    tracker.add_inflight(worker, n as u64);
+                                    if written < len
+                                        && written.saturating_sub(last_persist)
+                                            >= PARTIAL_FLUSH_STEP
+                                    {
+                                        if let Err(e) = dst.flush().await {
+                                            io_err = Some(e.into());
+                                            break;
+                                        }
+                                        {
+                                            let mut j = journal.lock().unwrap();
+                                            mark_partial_in_journal(
+                                                &mut j, idx, written, len,
+                                            );
+                                        }
+                                        persist_remote_journal(
+                                            sftp,
+                                            &journal_path,
+                                            journal,
+                                            journal_lock,
+                                        )
+                                        .await;
+                                        last_persist = written;
+                                    }
+                                }
+                                Err(e) => {
+                                    io_err = Some(e.into());
+                                    break;
+                                }
                             }
-                            dst.write_all(&buf[..n]).await?;
-                            remaining -= n as u64;
-                            tracker.add_inflight(worker, n as u64);
                         }
-                        dst.close().await?;
-                        Ok(())
+                        let mut flush_close_err: Option<std::io::Error> = None;
+                        let mut flush_ok = true;
+                        if let Err(e) = dst.flush().await {
+                            flush_ok = false;
+                            flush_close_err = Some(e);
+                        }
+                        if flush_ok && written > 0 && written < len {
+                            {
+                                let mut j = journal.lock().unwrap();
+                                mark_partial_in_journal(&mut j, idx, written, len);
+                            }
+                            persist_remote_journal(sftp, &journal_path, journal, journal_lock)
+                                .await;
+                        }
+                        if let Err(e) = dst.close().await {
+                            if flush_close_err.is_none() {
+                                flush_close_err = Some(e);
+                            }
+                        }
+                        if let Some(e) = io_err {
+                            return Err(e);
+                        }
+                        if let Some(e) = flush_close_err {
+                            return Err(e.into());
+                        }
+                        Ok(written == len)
                     }
                     .await;
+                    let delta = written.saturating_sub(start_in_chunk);
+                    tracker.commit_bytes(worker, delta);
                     match result {
-                        Ok(()) => {
-                            tracker.finish_chunk(worker, len);
+                        Ok(true) => {
                             {
-                                journal.lock().unwrap().done.push(idx);
+                                let mut j = journal.lock().unwrap();
+                                mark_done_in_journal(&mut j, idx);
                             }
-                            let _guard = journal_lock.lock().await;
-                            let snapshot = journal.lock().unwrap().clone();
-                            let _ =
-                                write_remote_journal(sftp, &journal_path, &snapshot).await;
+                            persist_remote_journal(sftp, &journal_path, journal, journal_lock)
+                                .await;
                         }
+                        Ok(false) => break,
                         Err(e) => {
-                            tracker.abort_chunk(worker);
-                            if is_cancelled(cancel)
-                                || abort.load(Ordering::Relaxed)
-                                || e.to_string() == "__abort__"
-                            {
-                                // 取消 / 其它流失败：保留远端断点文件等待续传
-                            } else {
-                                abort.store(true, Ordering::Relaxed);
-                                return Err(e);
+                            if is_cancelled(cancel) || abort.load(Ordering::Relaxed) {
+                                break;
                             }
+                            abort.store(true, Ordering::Relaxed);
+                            return Err(e);
                         }
                     }
                 }
@@ -1447,11 +1642,45 @@ mod tests {
             size,
             sig: "size:1024".into(),
             done: vec![2, 0, 2, 99],
+            partial: Vec::new(),
         };
         assert!(j.valid(size, "size:1024"));
         assert!(!j.valid(size, "size:2048"));
         assert!(!j.valid(size + 1, "size:1024"));
         assert_eq!(load_done_chunks(&j, size), vec![0, 2]);
+    }
+
+    #[test]
+    fn journal_keeps_partial_chunk_progress() {
+        let size = PART_CHUNK * 2 + 100;
+        let j = PartJournal {
+            v: 1,
+            chunk: PART_CHUNK,
+            size,
+            sig: "size:1024".into(),
+            done: vec![0],
+            partial: vec![
+                PartialChunk { idx: 1, bytes: 100 },
+                PartialChunk { idx: 1, bytes: 300 },
+                PartialChunk { idx: 0, bytes: 50 },
+                PartialChunk { idx: 2, bytes: 10 },
+                PartialChunk { idx: 2, bytes: 0 },
+                PartialChunk { idx: 3, bytes: 10 },
+            ],
+        };
+        let done: HashSet<u64> = load_done_chunks(&j, size).into_iter().collect();
+        assert_eq!(load_partial_chunks(&j, &done, size), vec![(1, 300), (2, 10)]);
+
+        let mut next = j.clone();
+        mark_done_in_journal(&mut next, 1);
+        assert!(next.partial.iter().all(|p| p.idx != 1));
+        assert!(next.done.contains(&1));
+
+        let mut fresh = PartJournal::fresh(size, "size:1024".into());
+        mark_partial_in_journal(&mut fresh, 2, 5, chunk_len(size, PART_CHUNK, 2));
+        assert_eq!(fresh.partial.len(), 1);
+        mark_partial_in_journal(&mut fresh, 2, chunk_len(size, PART_CHUNK, 2), chunk_len(size, PART_CHUNK, 2));
+        assert!(fresh.partial.is_empty());
     }
 
     #[test]

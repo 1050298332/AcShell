@@ -8,6 +8,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::forward::{self, RemoteTable};
 use crate::localfs;
+use crate::motd;
 use crate::model::{
     AccountLists, ExitPayload, FileEntry, FileMeta, Forward, ForwardInfo, ImportResult, OpenInfo,
     RdpInfo, ServerTime, Session, ShellCommandList, TransferPayload, VncInfo,
@@ -21,6 +22,7 @@ use crate::ssh::{self, ClientHandle};
 use crate::sshconfig;
 use crate::state::{unb64, AppState, Conn, LocalHandles, Sink, SshHandle};
 use crate::vnc;
+use crate::x11;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -388,7 +390,7 @@ async fn connect_jump(
     }
     let no_forwards: RemoteTable = Arc::new(Mutex::new(Vec::new()));
     let expected = state.known_hosts.lock().unwrap().get(&jump.host_key_id()).cloned();
-    let (handle, fp) = ssh::connect(jump, None, passphrase, expected.clone(), None, no_forwards)
+    let (handle, fp) = ssh::connect(jump, None, passphrase, expected.clone(), None, no_forwards, None)
         .await
         .map_err(|e| format!("跳板机「{}」连接失败：{e:#}", jump.name))?;
     if expected.is_none() {
@@ -412,6 +414,7 @@ pub async fn terminal_open(
     passphrase: Option<String>,
     cols: u16,
     rows: u16,
+    motd_enabled: Option<bool>,
 ) -> Result<OpenInfo, String> {
     let session = {
         let mut list = state.sessions.lock().unwrap();
@@ -439,7 +442,13 @@ pub async fn terminal_open(
             ssh: None,
         });
         state.conns.lock().unwrap().insert(term_id.clone(), conn);
-        pty::spawn_reader(app.clone(), term_id.clone(), local.reader);
+        let preamble = if motd_enabled.unwrap_or(true) {
+            let summary = motd::local_summary(&session, &shell);
+            Some(motd::MotdDisplay::from_summary(&summary, cols, true))
+        } else {
+            None
+        };
+        pty::spawn_reader(app.clone(), term_id.clone(), local.reader, preamble);
         pty::spawn_waiter(app, term_id, child);
         return Ok(OpenInfo {
             shell: Some(shell),
@@ -462,20 +471,48 @@ pub async fn terminal_open(
         Some(connect_jump(&state, &jump, passphrase.clone()).await?)
     };
 
+    // X11 转发：优先使用 AcShell 管理的内置 / 本机 X 服务器；失败时回退到环境中的外部显示。
+    let mut x11_session = None;
+    let mut x11_pre_warning = None;
+    if session.x11 {
+        match x11::acquire_for_session(&state.x11, &app, &term_id).await {
+            Ok((sess, _status)) => x11_session = Some(sess),
+            Err((err, _status)) => {
+                if let Some(ambient) = x11::ambient_session() {
+                    x11_session = Some(ambient);
+                } else {
+                    x11_pre_warning = Some(format!(
+                        "X11 转发未启用：{err}。{}",
+                        x11::client_hint()
+                    ));
+                }
+            }
+        }
+    }
+
     // 目标主机：先做主机指纹校验（TOFU）
     let remote_table: RemoteTable = Arc::new(Mutex::new(Vec::new()));
     let key_id = session.host_key_id();
     let expected = state.known_hosts.lock().unwrap().get(&key_id).cloned();
-    let (handle, fingerprint) = ssh::connect(
+    let connected = ssh::connect(
         &session,
         password,
         passphrase,
         expected.clone(),
         jump_handle.as_ref(),
         remote_table.clone(),
+        x11_session.as_ref().map(|s| s.endpoint.clone()),
     )
-    .await
-    .map_err(|e| format!("{e:#}"))?;
+    .await;
+    let (handle, fingerprint) = match connected {
+        Ok(v) => v,
+        Err(e) => {
+            if session.x11 {
+                x11::release_for_session(&state.x11, &app, &term_id).await;
+            }
+            return Err(format!("{e:#}"));
+        }
+    };
 
     let host_key_new = expected.is_none();
     if host_key_new {
@@ -487,9 +524,16 @@ pub async fn terminal_open(
         let _ = state.save_known_hosts();
     }
 
-    let channel = ssh::open_shell(&handle, cols, rows, session.x11)
-        .await
-        .map_err(|e| format!("打开远程 Shell 失败：{e}"))?;
+    let opened = ssh::open_shell(&handle, cols, rows, x11_session.as_ref()).await;
+    let (channel, x11_warning) = match opened {
+        Ok(v) => v,
+        Err(e) => {
+            if session.x11 {
+                x11::release_for_session(&state.x11, &app, &term_id).await;
+            }
+            return Err(format!("打开远程 Shell 失败：{e}"));
+        }
+    };
     let (read, write) = channel.split();
 
     let sftp_session = ssh::open_sftp(&handle).await.map(Arc::new);
@@ -520,10 +564,22 @@ pub async fn terminal_open(
             ssh: Some(ssh_handle.clone()),
         }),
     );
-    ssh::spawn_reader(app, term_id, read);
+    let preamble = if motd_enabled.unwrap_or(true) {
+        let summary = motd::remote_summary(&ssh_handle.handle, &session).await;
+        Some(motd::MotdDisplay::from_summary(&summary, cols, true))
+    } else {
+        None
+    };
+    ssh::spawn_reader(app, term_id, read, preamble);
 
     // 自动启动会话里勾选了「自动」的转发
     let mut warnings = Vec::new();
+    if let Some(warning) = x11_pre_warning {
+        warnings.push(warning);
+    }
+    if let Some(warning) = x11_warning {
+        warnings.push(warning);
+    }
     let autos: Vec<Forward> = session
         .forwards
         .iter()
@@ -651,11 +707,12 @@ pub async fn terminal_close(
     let _ = app.emit(
         "term://closed",
         ExitPayload {
-            term_id,
+            term_id: term_id.clone(),
             code: None,
             message: Some("终端已关闭".into()),
         },
     );
+    x11::release_for_session(&state.x11, &app, &term_id).await;
     Ok(())
 }
 

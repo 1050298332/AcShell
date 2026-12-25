@@ -93,6 +93,36 @@ export interface OpenInfo {
   warnings?: string[];
 }
 
+/** 内置 / 本机 X 服务器状态与配置 */
+export interface X11Status {
+  platform: string;
+  available: boolean;
+  running: boolean;
+  managed: boolean;
+  bundled: boolean;
+  serverKind: string;
+  /** bundled | installed | system | missing */
+  source: string;
+  display: string;
+  endpoint: string;
+  authFile?: string | null;
+  pid?: number | null;
+  canStart: boolean;
+  canStop: boolean;
+  mode: string;
+  options: string[];
+  autoStop: boolean;
+  detail: string;
+  hint: string;
+}
+
+/** X 服务启动测试结果：output 可直接复制反馈 */
+export interface X11TestResult {
+  ok: boolean;
+  status: X11Status;
+  output: string;
+}
+
 /** VNC 中继启动信息 */
 export interface VncInfo {
   wsPort: number;

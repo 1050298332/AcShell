@@ -138,11 +138,26 @@ export function ContextMenuHost() {
     };
   }, [menu]);
 
-  // 打开后聚焦第一项，方便纯键盘操作
+  // 打开后聚焦第一项，方便纯键盘操作；关闭时若焦点落空（如点击菜单项）则还给原控件。
   useEffect(() => {
     if (!menu) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const first = rootRef.current?.querySelector<HTMLButtonElement>(".ctx-item:not(:disabled)");
     first?.focus();
+    return () => {
+      window.setTimeout(() => {
+        const active = document.activeElement;
+        const focusLost =
+          !active ||
+          active === document.body ||
+          (active instanceof HTMLElement && active.closest(".ctx-menu"));
+        if (!focusLost || !previous || !previous.isConnected) return;
+        // 若已打开新菜单或弹窗，不要把焦点抢回它们后面
+        if (document.querySelector(".ctx-menu, .modal-mask")) return;
+        if (previous instanceof HTMLElement && previous.closest(".modal-mask")) return;
+        previous.focus();
+      }, 0);
+    };
   }, [menu]);
 
   if (!menu) return null;

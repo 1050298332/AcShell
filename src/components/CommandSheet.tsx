@@ -355,7 +355,7 @@ export function CommandSheet({
             } · 点击插入到当前终端，不会自动执行`
       }
       icon={
-        <span style={{ color: "#5aa9ff", display: "inline-flex" }}>
+        <span style={{ color: "var(--info)", display: "inline-flex" }}>
           <IconBook size={16} />
         </span>
       }

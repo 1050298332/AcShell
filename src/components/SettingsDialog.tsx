@@ -1,5 +1,7 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { Modal } from "./Modal";
+import { api, errText } from "../lib/api";
+import { writeClipboard } from "../lib/clipboard";
 import { IconArchive, IconKey, IconMonitor, IconPalette, IconSettings, IconShield, IconTerminal } from "./Icons";
 import {
   DEFAULT_THEME,
@@ -21,6 +23,8 @@ import {
   isDefaultCommandRiskSettings,
   isDefaultJarBackupSettings,
   isDefaultManagerLayout,
+  getTermMotdEnabled,
+  setTermMotdEnabled,
   JAR_BACKUP_TEMPLATE_DEFAULT,
   renderJarBackupName,
   resetCommandRiskSettings,
@@ -54,7 +58,14 @@ import {
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 const ZOOM_KEYS = IS_MAC ? "⌘ + = / - / 0" : "Ctrl + = / - / 0";
 
-type SettingsSection = "appearance" | "theme" | "terminal" | "security" | "jar" | "shortcuts";
+type SettingsSection =
+  | "appearance"
+  | "theme"
+  | "terminal"
+  | "x11"
+  | "security"
+  | "jar"
+  | "shortcuts";
 
 interface ThemeField {
   key: ThemeColorKey;
@@ -260,6 +271,7 @@ export function SettingsDialog({
   const [section, setSection] = useState<SettingsSection>("appearance");
   const [termScale, setTermScale] = useState(getTermFontScale);
   const [stampsOn, setStampsOn] = useState(getTermTimestamps);
+  const [motdOn, setMotdOn] = useState(getTermMotdEnabled);
   const [theme, setTheme] = useState<ThemePalette>(() => getThemePalette());
   const [jarBackup, setJarBackupState] = useState<JarBackupSettings>(() => getJarBackupSettings());
   const [jarTemplateDraft, setJarTemplateDraft] = useState(
@@ -270,6 +282,10 @@ export function SettingsDialog({
   );
   const [riskInput, setRiskInput] = useState("");
   const [riskError, setRiskError] = useState<string | null>(null);
+  const [x11Testing, setX11Testing] = useState(false);
+  const [x11TestOk, setX11TestOk] = useState<boolean | null>(null);
+  const [x11TestOutput, setX11TestOutput] = useState("");
+  const [x11Copied, setX11Copied] = useState(false);
   const riskCommandsDefault =
     riskSettings.commands.length === DEFAULT_COMMAND_RISK_COMMANDS.length &&
     riskSettings.commands.every((c, i) => c === DEFAULT_COMMAND_RISK_COMMANDS[i]);
@@ -336,6 +352,34 @@ export function SettingsDialog({
     setRiskError(null);
   };
 
+  const runX11Test = async () => {
+    if (x11Testing) return;
+    setX11Testing(true);
+    setX11TestOk(null);
+    setX11TestOutput("");
+    setX11Copied(false);
+    try {
+      const result = await api.x11Test();
+      setX11TestOk(result.ok);
+      setX11TestOutput(result.output);
+    } catch (e) {
+      setX11TestOk(false);
+      setX11TestOutput(`测试调用失败：${errText(e)}`);
+    } finally {
+      setX11Testing(false);
+    }
+  };
+
+  const copyX11TestOutput = () => {
+    if (!x11TestOutput) return;
+    writeClipboard(x11TestOutput)
+      .then(() => {
+        setX11Copied(true);
+        window.setTimeout(() => setX11Copied(false), 1800);
+      })
+      .catch(() => setX11Copied(false));
+  };
+
   useEffect(() => {
     const onFont = (ev: Event) => setTermScale((ev as CustomEvent<number>).detail);
     const onStamp = (ev: Event) => setStampsOn(Boolean((ev as CustomEvent<boolean>).detail));
@@ -374,6 +418,7 @@ export function SettingsDialog({
   const resetAll = () => {
     setTermScale(resetTermFontScale());
     setStampsOn(setTermTimestamps(true));
+    setMotdOn(setTermMotdEnabled(true));
     setTheme(resetThemePalette());
     resetUiScale("sidebar");
     resetUiScale("files");
@@ -390,6 +435,7 @@ export function SettingsDialog({
   const isDefault =
     Math.abs(termScale - TERM_SCALE_DEFAULT) < 1e-6 &&
     stampsOn &&
+    motdOn &&
     activeThemePreset === "default" &&
     uiScales.sidebar === UI_SCALE_DEFAULT &&
     uiScales.files === UI_SCALE_DEFAULT &&
@@ -546,6 +592,14 @@ export function SettingsDialog({
           >
             <IconTerminal size={14} />
             <span>终端</span>
+          </button>
+          <button
+            type="button"
+            className={section === "x11" ? "on" : ""}
+            onClick={() => setSection("x11")}
+          >
+            <IconMonitor size={14} />
+            <span>X 服务</span>
           </button>
           <button
             type="button"
@@ -792,7 +846,85 @@ export function SettingsDialog({
                   </label>
                 </div>
               </div>
+              <div className="settings-section-title" style={{ marginTop: 14 }}>
+                启动 MOTD 与系统状态摘要
+              </div>
+              <div className="settings-section-desc">
+                新建本机或 SSH 终端时，在提示符前播放动态 AcShell 艺术字（窄终端自动切换为紧凑字符画），并输出每日问候和系统状态摘要；已有终端不受影响，可在下方关闭。
+              </div>
+              <div className="settings-card">
+                <div className="settings-row">
+                  <label className="remember-row settings-check">
+                    <input
+                      type="checkbox"
+                      checked={motdOn}
+                      onChange={() => setMotdOn(setTermMotdEnabled(!motdOn))}
+                    />
+                    <span>
+                      创建终端时显示 MOTD
+                      <em>包含主机、系统、内核、运行时间、CPU、内存与磁盘摘要</em>
+                    </span>
+                  </label>
+                </div>
+              </div>
             </div>
+          )}
+
+          {section === "x11" && (
+            <>
+              <div className="settings-section">
+                <div className="settings-section-title">X 服务启动测试</div>
+                <div className="settings-section-desc">
+                  X 服务可以独立启动，不必先连接服务器。Windows 使用随包内置 yserver，macOS 管理本机
+                  XQuartz，Linux 使用系统 X11 / XWayland。测试会启动 X 服务（若尚未运行）并执行一次
+                  X11 握手与认证检查，失败时输出完整诊断和日志，可直接复制反馈。
+                </div>
+                <div className="settings-card">
+                  <div className="settings-row">
+                    <div className="settings-row-text">
+                      <div className="settings-row-label">测试当前平台 X 服务</div>
+                      <div className="settings-row-hint">
+                        Windows 优先尝试硬件 Vulkan，失败后自动使用随包 lavapipe
+                        软件渲染重试；macOS 使用本机 XQuartz；Linux 检测当前桌面会话的 DISPLAY /
+                        XAUTHORITY。测试成功后服务保持运行，可供 X11 转发会话直接使用。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn primary x11-test-btn"
+                      onClick={() => void runX11Test()}
+                      disabled={x11Testing}
+                    >
+                      {x11Testing ? "正在测试…" : "测试 X 服务启动"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {(x11TestOutput || x11Testing) && (
+                <div className="settings-section">
+                  <div className="x11-test-head">
+                    <div
+                      className={`x11-test-state ${
+                        x11Testing ? "pending" : x11TestOk ? "ok" : "fail"
+                      }`}
+                    >
+                      {x11Testing
+                        ? "正在启动并测试 X 服务…"
+                        : x11TestOk
+                          ? "测试通过"
+                          : "测试失败"}
+                    </div>
+                    {x11TestOutput && (
+                      <button type="button" className="btn sm" onClick={copyX11TestOutput}>
+                        {x11Copied ? "已复制" : "复制输出"}
+                      </button>
+                    )}
+                  </div>
+                  {x11TestOutput && <pre className="x11-test-output">{x11TestOutput}</pre>}
+                </div>
+              )}
+            </>
           )}
 
           {section === "security" && (

@@ -3,8 +3,9 @@ import type { ClientStats } from "../types";
 import { api } from "../lib/api";
 
 const MAX_POINTS = 18;
-const LOCAL_POLL_MS = 2000;
-const REMOTE_POLL_MS = 4000;
+// 本机 1 秒、远端 2 秒：足够接近实时，同时避免高频刷新 CPU 和 SFTP/SSH 命令开销
+const LOCAL_POLL_MS = 1000;
+const REMOTE_POLL_MS = 2000;
 
 function formatRate(bytesPerSec: number): string {
   const v = Math.max(0, bytesPerSec);
@@ -58,6 +59,7 @@ function Spark({ values, color }: { values: number[]; color: string }) {
         points={points}
         fill="none"
         stroke={color}
+        style={{ stroke: color }}
         strokeWidth="1.3"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -85,36 +87,44 @@ export function ResourceMonitor({
 
   useEffect(() => {
     let alive = true;
+    let timer = 0;
+    let round = 0;
     setStats(null);
     setHist({ cpu: [], mem: [], net: [] });
+    const schedule = (ms: number) => {
+      if (!alive) return;
+      timer = window.setTimeout(tick, ms);
+    };
     const tick = () => {
       const request = remote ? api.serverStats(termId) : api.clientStats();
       request
         .then((s) => {
           if (!alive) return;
           setStats(s);
-          const cpuSample = s.remote ? s.systemCpu : s.processCpu;
-          const memSample = s.remote ? s.systemMemUsedMb : s.processMemMb;
+          const cpuSample = Math.max(0, Math.min(100, s.systemCpu));
+          const memSample = Math.max(0, s.systemMemUsedMb);
           setHist((h) => ({
-            cpu: [...h.cpu, Math.max(0, cpuSample)].slice(-MAX_POINTS),
-            mem: [...h.mem, Math.max(0, memSample)].slice(-MAX_POINTS),
+            cpu: [...h.cpu, cpuSample].slice(-MAX_POINTS),
+            mem: [...h.mem, memSample].slice(-MAX_POINTS),
             net: [...h.net, Math.max(0, s.netRxBps + s.netTxBps)].slice(-MAX_POINTS),
           }));
+          round++;
+          // CPU / 网络基于两次采样差值：首次拿到基准后很快补采一次，避免长时间显示 0 / 平均值
+          schedule(round === 1 ? (remote ? 700 : 350) : pollMs);
         })
-        .catch(() => {});
+        .catch(() => schedule(pollMs));
     };
     tick();
-    const id = window.setInterval(tick, pollMs);
     return () => {
       alive = false;
-      window.clearInterval(id);
+      window.clearTimeout(timer);
     };
   }, [termId, remote, pollMs]);
 
   if (!stats) return null;
   const isRemote = stats.remote;
-  const cpu = Math.max(0, isRemote ? stats.systemCpu : stats.processCpu);
-  const cpuText = cpu >= 10 ? `${Math.round(cpu)}%` : `${cpu.toFixed(1)}%`;
+  const systemCpu = Math.max(0, Math.min(100, stats.systemCpu));
+  const cpuText = systemCpu >= 10 ? `${Math.round(systemCpu)}%` : `${systemCpu.toFixed(1)}%`;
   const memPct =
     stats.systemMemTotalMb > 0
       ? `${Math.round((stats.processMemMb / stats.systemMemTotalMb) * 100)}%`
@@ -123,11 +133,10 @@ export function ResourceMonitor({
     stats.systemMemTotalMb > 0
       ? Math.round((stats.systemMemUsedMb / stats.systemMemTotalMb) * 100)
       : 0;
-  const memChipText = isRemote
-    ? stats.systemMemTotalMb > 0
+  const memChipText =
+    stats.systemMemTotalMb > 0
       ? `${systemMemPct}%`
-      : formatMem(stats.systemMemUsedMb)
-    : formatMem(stats.processMemMb);
+      : formatMem(stats.systemMemUsedMb);
   const disks = (stats.disks ?? [])
     .map((d) => {
       const total = Math.max(0, d.totalMb || 0);
@@ -152,12 +161,12 @@ export function ResourceMonitor({
     <span className="res-monitor">
       <span className="res-chip">
         <span className="res-label">CPU</span>
-        <Spark values={hist.cpu} color="#38d9a9" />
+        <Spark values={hist.cpu} color="var(--accent)" />
         <span className="res-value">{cpuText}</span>
       </span>
       <span className="res-chip">
         <span className="res-label">内存</span>
-        <Spark values={hist.mem} color="#5aa9ff" />
+        <Spark values={hist.mem} color="var(--info)" />
         <span className="res-value">{memChipText}</span>
       </span>
       <span className="res-chip net">
@@ -214,7 +223,7 @@ export function ResourceMonitor({
             <span className="res-tip-row">
               <span className="res-tip-key">客户端进程</span>
               <span className="res-tip-val">
-                CPU {cpu.toFixed(1)}% · 内存 {formatMem(stats.processMemMb)}
+                CPU {stats.processCpu.toFixed(1)}% · 内存 {formatMem(stats.processMemMb)}
                 {memPct ? `（占整机 ${memPct}）` : ""}
               </span>
             </span>
@@ -223,6 +232,7 @@ export function ResourceMonitor({
               <span className="res-tip-val">
                 CPU {stats.systemCpu.toFixed(1)}% · 内存 {formatMem(stats.systemMemUsedMb)} /{" "}
                 {formatMem(stats.systemMemTotalMb)}
+                {stats.systemMemTotalMb > 0 ? `（${systemMemPct}%）` : ""}
               </span>
             </span>
             <span className="res-tip-row">

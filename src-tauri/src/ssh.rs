@@ -10,6 +10,7 @@ use tauri::{AppHandle, Emitter};
 use crate::forward::RemoteTable;
 use crate::model::{DataPayload, ExitPayload, Session};
 use crate::state::b64;
+use crate::x11::{self, X11Endpoint, X11Session};
 
 /// 连接句柄在多处共享：转发 task、撤销远程监听都要用。
 pub type ClientHandle = Arc<Handle<SshClient>>;
@@ -19,8 +20,8 @@ pub struct SshClient {
     seen: Arc<Mutex<Option<String>>>,
     /// -R 转发：服务端回连时用来查目标
     remote_forwards: RemoteTable,
-    /// X11：本机 X 服务器 socket 路径
-    x11_socket: Arc<Mutex<Option<String>>>,
+    /// X11：本机 X 服务器端点（Unix socket 或 TCP）
+    x11_endpoint: Arc<Mutex<Option<X11Endpoint>>>,
 }
 
 impl client::Handler for SshClient {
@@ -79,14 +80,11 @@ impl client::Handler for SshClient {
         reply: russh::client::ChannelOpenHandle,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
-        let socket = self.x11_socket.lock().ok().and_then(|g| g.clone());
+        let endpoint = self.x11_endpoint.lock().ok().and_then(|g| g.clone());
         reply.accept().await;
-        #[cfg(unix)]
-        if let Some(path) = socket {
-            crate::forward::spawn_x11_pump(channel, path);
+        if let Some(endpoint) = endpoint {
+            crate::forward::spawn_x11_pump(channel, endpoint);
         }
-        #[cfg(not(unix))]
-        let _ = socket;
         Ok(())
     }
 }
@@ -108,6 +106,7 @@ pub async fn connect(
     expected: Option<String>,
     jump: Option<&ClientHandle>,
     remote_forwards: RemoteTable,
+    x11_endpoint: Option<X11Endpoint>,
 ) -> Result<(Handle<SshClient>, String)> {
     if session.host.trim().is_empty() {
         bail!("主机地址为空");
@@ -120,12 +119,11 @@ pub async fn connect(
         keepalive_max: 3,
         ..Default::default()
     });
-    let x11_socket = x11_socket_path(session.x11);
     let handler = SshClient {
         expected: expected.clone(),
         seen: seen.clone(),
         remote_forwards,
-        x11_socket: Arc::new(Mutex::new(x11_socket)),
+        x11_endpoint: Arc::new(Mutex::new(x11_endpoint)),
     };
 
     let connected = match jump {
@@ -286,13 +284,13 @@ async fn auth_with_agent(handle: &mut Handle<SshClient>, user: &str) -> Result<b
     Ok(false)
 }
 
-/// 打开一个交互式 shell 通道。
+/// 打开一个交互式 shell 通道。返回值第二项为 X11 转发不可用时的提示。
 pub async fn open_shell(
     handle: &Handle<SshClient>,
     cols: u16,
     rows: u16,
-    x11: bool,
-) -> Result<russh::Channel<client::Msg>> {
+    x11_session: Option<&X11Session>,
+) -> Result<(russh::Channel<client::Msg>, Option<String>)> {
     let channel = handle.channel_open_session().await?;
     channel
         .request_pty(
@@ -305,15 +303,31 @@ pub async fn open_shell(
             &[],
         )
         .await?;
-    if x11 {
-        // cookie 必须与本地 X 服务器认的那个一致，否则远端 X 客户端过不了认证
-        let (proto, cookie, screen) = x11_auth();
-        channel
-            .request_x11(true, false, proto, cookie, screen)
-            .await?;
+    let mut x11_warning = None;
+    if let Some(session) = x11_session {
+        match x11::probe_endpoint(&session.endpoint).await {
+            Ok(()) => {
+                // cookie 必须与本地 X 服务器认的那个一致，否则远端 X 客户端过不了认证
+                channel
+                    .request_x11(
+                        true,
+                        false,
+                        "MIT-MAGIC-COOKIE-1".to_string(),
+                        session.cookie.clone(),
+                        session.screen,
+                    )
+                    .await?;
+            }
+            Err(e) => {
+                x11_warning = Some(format!(
+                    "X11 转发未启用：{e}。{}",
+                    x11::client_hint()
+                ));
+            }
+        }
     }
     channel.request_shell(true).await?;
-    Ok(channel)
+    Ok((channel, x11_warning))
 }
 
 /// 打开 SFTP 通道。服务器未启用 sftp 子系统时返回 None。
@@ -355,9 +369,32 @@ pub async fn exec(handle: &Handle<SshClient>, command: &str) -> Result<ExecOutpu
     })
 }
 
-/// 读取 SSH 通道输出并转发到前端。
-pub fn spawn_reader(app: AppHandle, term_id: String, mut read: russh::ChannelReadHalf) {
+/// 读取 SSH 通道输出并转发到前端。若提供启动前言（MOTD），先推送前言再读取 shell 输出。
+pub fn spawn_reader(
+    app: AppHandle,
+    term_id: String,
+    mut read: russh::ChannelReadHalf,
+    preamble: Option<crate::motd::MotdDisplay>,
+) {
     tauri::async_runtime::spawn(async move {
+        if let Some(display) = preamble {
+            let total = display.frames.len();
+            for (index, frame) in display.frames.into_iter().enumerate() {
+                if frame.is_empty() {
+                    continue;
+                }
+                let _ = app.emit(
+                    "term://data",
+                    DataPayload {
+                        term_id: term_id.clone(),
+                        data: b64(frame.as_bytes()),
+                    },
+                );
+                if index + 1 < total && display.frame_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(display.frame_delay_ms)).await;
+                }
+            }
+        }
         let mut exit_code: Option<i32> = None;
         loop {
             match read.wait().await {
@@ -397,98 +434,4 @@ pub fn spawn_reader(app: AppHandle, term_id: String, mut read: russh::ChannelRea
             },
         );
     });
-}
-
-// ---------- X11 辅助 ----------
-
-fn display_from_env() -> Option<(u32, String)> {
-    let display = std::env::var("DISPLAY").ok()?;
-    // 形如 :0、:0.0、localhost:10.0
-    let after = display.rsplit(':').next()?;
-    let num = after.split('.').next()?.parse::<u32>().ok()?;
-    Some((num, display))
-}
-
-#[cfg(unix)]
-fn x11_socket_path(enabled: bool) -> Option<String> {
-    if !enabled {
-        return None;
-    }
-    let (num, _) = display_from_env().unwrap_or((0, ":0".into()));
-    let path = format!("/tmp/.X11-unix/X{num}");
-    if std::path::Path::new(&path).exists() {
-        Some(path)
-    } else {
-        None
-    }
-}
-
-#[cfg(not(unix))]
-fn x11_socket_path(enabled: bool) -> Option<String> {
-    // Windows 上需要 X 服务器监听 TCP 6000，暂不支持
-    let _ = enabled;
-    None
-}
-
-/// 从 `~/.Xauthority` 取 MIT-MAGIC-COOKIE-1。
-fn x11_auth() -> (String, String, u32) {
-    let (num, _) = display_from_env().unwrap_or((0, ":0".into()));
-    let cookie = read_xauthority(num).unwrap_or_default();
-    ("MIT-MAGIC-COOKIE-1".to_string(), cookie, 0)
-}
-
-/// 极简 Xauthority 解析：大端长度前缀的条目列表。
-#[cfg(unix)]
-fn read_xauthority(display: u32) -> Option<String> {
-    let home = dirs::home_dir()?;
-    let raw = std::fs::read(home.join(".Xauthority")).ok()?;
-    let mut i = 0usize;
-    let read_u16 = |buf: &[u8], i: &mut usize| -> Option<u16> {
-        if *i + 2 > buf.len() {
-            return None;
-        }
-        let v = u16::from_be_bytes([buf[*i], buf[*i + 1]]);
-        *i += 2;
-        Some(v)
-    };
-    let mut fallback = None;
-    while i < raw.len() {
-        let _family = read_u16(&raw, &mut i)?;
-        let addr_len = read_u16(&raw, &mut i)? as usize;
-        i = i.checked_add(addr_len)?;
-        let num_len = read_u16(&raw, &mut i)? as usize;
-        if i + num_len > raw.len() {
-            return None;
-        }
-        let number = String::from_utf8_lossy(&raw[i..i + num_len]).into_owned();
-        i += num_len;
-        let name_len = read_u16(&raw, &mut i)? as usize;
-        if i + name_len > raw.len() {
-            return None;
-        }
-        let name = String::from_utf8_lossy(&raw[i..i + name_len]).into_owned();
-        i += name_len;
-        let data_len = read_u16(&raw, &mut i)? as usize;
-        if i + data_len > raw.len() {
-            return None;
-        }
-        let data = &raw[i..i + data_len];
-        i += data_len;
-
-        if name == "MIT-MAGIC-COOKIE-1" {
-            let hex = data.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            if number == display.to_string() {
-                return Some(hex);
-            }
-            if fallback.is_none() {
-                fallback = Some(hex);
-            }
-        }
-    }
-    fallback
-}
-
-#[cfg(not(unix))]
-fn read_xauthority(_display: u32) -> Option<String> {
-    None
 }

@@ -15,6 +15,7 @@ use crate::secrets::SecretVault;
 use crate::ssh::ClientHandle;
 use crate::stats::{RemoteStatsMonitor, StatsMonitor};
 use crate::vnc::VncRelay;
+use crate::x11::X11Service;
 
 /// 终端输入的去向：本地 PTY 或 SSH 通道。
 pub enum Sink {
@@ -65,6 +66,8 @@ pub struct AppState {
     pub remote_stats: Mutex<HashMap<String, RemoteStatsMonitor>>,
     /// 正在进行的 SFTP 传输：传输 id -> 取消标记
     pub transfers: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    /// 内置 / 本机 X 服务器服务
+    pub x11: Arc<Mutex<X11Service>>,
 }
 
 impl AppState {
@@ -73,6 +76,7 @@ impl AppState {
         let known_hosts: HashMap<String, String> =
             crate::store::read_json(&dir.join("known_hosts.json"));
         let secrets = SecretVault::load(dir.clone());
+        let x11 = Arc::new(Mutex::new(X11Service::new(dir.clone())));
         Self {
             dir,
             sessions: Mutex::new(sessions),
@@ -84,6 +88,7 @@ impl AppState {
             stats: Mutex::new(StatsMonitor::new()),
             remote_stats: Mutex::new(HashMap::new()),
             transfers: Mutex::new(HashMap::new()),
+            x11,
         }
     }
 

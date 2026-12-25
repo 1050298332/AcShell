@@ -635,7 +635,14 @@ export function SessionDialog({
                       />
                       <span>开启 X11 转发</span>
                     </label>
-                    <div className="sd-hint">macOS 需安装 XQuartz。</div>
+                    <div className="sd-hint">
+                      {/Win/.test(navigator.platform)
+                        ? "Windows 连接时自动启动内置 X 服务（多窗口模式）；也可使用本机已安装的 VcXsrv / Xming。"
+                        : /Mac|iPhone|iPad/.test(navigator.platform)
+                          ? "macOS 连接时自动启动本机 XQuartz（/opt/X11/bin/Xquartz）；未安装时请先安装 XQuartz。"
+                          : "Linux 直接使用桌面会话的 X11 / XWayland 显示（DISPLAY / XAUTHORITY），无需单独启动。"}
+                      可在「设置 → X 服务」中独立测试启动，连接后也可在终端标签的 X 标识中查看配置、状态并手动开启或关闭。
+                    </div>
                   </div>
                 </div>
               </div>

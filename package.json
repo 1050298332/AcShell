@@ -1,7 +1,7 @@
 {
   "name": "acshell",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "AcShell · 艾壳终端 —— 国产 SSH / SFTP 终端工作台",
   "license": "MIT",
   "author": "Aclles",
@@ -19,8 +19,9 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "app": "npm run prepare:jre && npm run build:rdp && tauri dev",
+    "app": "npm run prepare:jre && npm run build:rdp && npm run prepare:xserver && tauri dev",
     "prepare:jre": "node scripts/prepare-jre.mjs",
+    "prepare:xserver": "node scripts/prepare-xserver.mjs",
     "build:rdp": "node scripts/build-rdp-helper.mjs",
     "build:rdp:debug": "node scripts/build-rdp-helper.mjs --debug",
     "dist": "tauri build"

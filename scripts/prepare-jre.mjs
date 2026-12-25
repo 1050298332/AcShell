@@ -346,19 +346,23 @@ async function ensureJdk(target, force) {
     return local21;
   }
 
+  const targetCache = join(CACHE_DIR, "jdk", target.triple);
+  if (!force && existsSync(targetCache)) {
+    for (const entry of readdirSync(targetCache, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const cached = findJdkRoot(join(targetCache, entry.name));
+      if (cached && existsSync(join(cached, "jmods"))) {
+        log(`复用已解压 JDK：${cached}`);
+        return cached;
+      }
+    }
+  }
+
   const pkg = await fetchTemurinPackage(target);
   if (!pkg.link || !pkg.checksum) {
     throw new Error("Temurin API 返回的 JDK 信息不完整");
   }
-  const targetCache = join(CACHE_DIR, "jdk", target.triple);
   const extractedRoot = join(targetCache, pkg.releaseName);
-  if (!force) {
-    const cached = findJdkRoot(extractedRoot);
-    if (cached && existsSync(join(cached, "jmods"))) {
-      log(`复用已解压 JDK：${cached}`);
-      return cached;
-    }
-  }
   if (existsSync(extractedRoot)) rmSync(extractedRoot, { recursive: true, force: true });
   const archive = join(targetCache, pkg.name || "jdk.tar.gz");
   await downloadFile(pkg.link, archive, pkg.checksum, `${pkg.releaseName} (${target.triple})`);

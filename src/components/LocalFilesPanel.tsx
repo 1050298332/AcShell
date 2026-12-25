@@ -595,7 +595,6 @@ export function LocalFilesPanel({
           >
             <IconFolderPlus size={12} /> 新建文件夹
           </button>
-          <span className="sftp-toolbar-hint">右键文件有更多操作</span>
         </div>
       </div>
 

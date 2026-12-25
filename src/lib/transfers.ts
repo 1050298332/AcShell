@@ -209,7 +209,13 @@ export function retryTransfer(id: string) {
   const old = items.find((i) => i.id === id);
   if (!old) return;
   items = items.filter((i) => i.id !== id);
-  addItem(old.kind, old.termId, old.name, old.source, old.target);
+  const next = addItem(old.kind, old.termId, old.name, old.source, old.target);
+  // 续传期间先保留上次进度，待后端回报真实断点后再校正，避免进度条先归零闪回
+  if (old.total > 0) {
+    next.total = old.total;
+    next.bytes = Math.min(old.bytes, old.total);
+    notify();
+  }
 }
 
 export function removeTransfer(id: string) {

@@ -9,6 +9,7 @@ import { attachTerm, bytesToB64 } from "../lib/bus";
 import {
   getTermFontScale,
   getTermFontSize,
+  getTermMotdEnabled,
   getTermTimestamps,
   resetTermFontScale,
   setTermFontScale,
@@ -36,6 +37,7 @@ import { readClipboard, writeClipboard } from "../lib/clipboard";
 import {
   getThemePalette,
   hexToRgba,
+  isLightPalette,
   mixHex,
   THEME_EVENT,
   type ThemePalette,
@@ -55,19 +57,76 @@ interface HintState {
   mode: "prefix" | "usage";
   items: CommandInfo[];
   command: CommandInfo | null;
+  /** 当前用上下键选中的候选项索引；未手动选择时默认 0（首项） */
+  selected: number;
   /** 相对终端区域左上角的定位 */
   left: number;
   top: number;
   above: boolean;
 }
 
+/** 固定选区配色：不取自主题 accent，切换任何主题预设都保持一致的高对比选区。 */
+const TERM_SELECTION: Pick<
+  ITheme,
+  "selectionBackground" | "selectionInactiveBackground" | "selectionForeground"
+> = {
+  selectionBackground: "#2563eb",
+  selectionInactiveBackground: "#1d4ed8",
+  selectionForeground: "#ffffff",
+};
+
+export const FOCUS_TERMINAL_EVENT = "acshell:focus-terminal";
+
+/** 请求键盘焦点回到当前活动终端（弹窗关闭、状态栏操作后调用）。 */
+export function focusActiveTerminal() {
+  window.dispatchEvent(new CustomEvent(FOCUS_TERMINAL_EVENT));
+}
+
+/** 自动聚焦终端前检查：弹窗打开或用户正在终端查找框输入时不要抢焦点。 */
+function canAutoFocusTerminal(active: boolean): boolean {
+  if (!active) return false;
+  const el = document.activeElement as HTMLElement | null;
+  if (!el || el === document.body) return true;
+  if (el.closest(".modal-mask")) return false;
+  if (el.classList.contains("xterm-helper-textarea")) return true;
+  if (el.closest(".term-search")) return false;
+  // 新建连接后即使用户曾在侧栏搜索框输入，也应把焦点交给刚就绪的终端
+  return true;
+}
+
 function terminalThemeFor(palette: ThemePalette): ITheme {
+  if (isLightPalette(palette)) {
+    // 浅色终端使用深色 ANSI 色，避免亮色文字在白底上看不清。
+    return {
+      background: palette.bg,
+      foreground: palette.text,
+      cursor: palette.accent,
+      cursorAccent: palette.bg,
+      ...TERM_SELECTION,
+      black: palette.text,
+      red: palette.danger,
+      green: palette.accent,
+      yellow: palette.warn,
+      blue: palette.info,
+      magenta: "#8a3fb0",
+      cyan: "#0b6f82",
+      white: palette.muted,
+      brightBlack: palette.muted,
+      brightRed: mixHex(palette.danger, "#000000", 0.18),
+      brightGreen: mixHex(palette.accent, "#000000", 0.16),
+      brightYellow: mixHex(palette.warn, "#000000", 0.16),
+      brightBlue: mixHex(palette.info, "#000000", 0.16),
+      brightMagenta: "#77309b",
+      brightCyan: "#09596a",
+      brightWhite: palette.textDim,
+    };
+  }
   return {
     background: palette.bg,
     foreground: palette.text,
     cursor: palette.accent,
     cursorAccent: palette.bg,
-    selectionBackground: hexToRgba(palette.accent, 0.28),
+    ...TERM_SELECTION,
     black: palette.line,
     red: palette.danger,
     green: palette.accent,
@@ -132,6 +191,8 @@ export function TerminalPane({
   onToast: (text: string, tone?: "info" | "ok" | "error") => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
@@ -173,6 +234,8 @@ export function TerminalPane({
     const term = new Terminal({
       cursorBlink: true,
       cursorStyle: "bar",
+      cursorWidth: 2,
+      cursorInactiveStyle: "bar",
       fontSize: getTermFontSize(),
       lineHeight: 1.25,
       fontFamily: MONO,
@@ -226,6 +289,60 @@ export function TerminalPane({
     stampLayer.className = "term-stamps";
     host.appendChild(stampLayer);
     const stampPool: HTMLDivElement[] = [];
+
+    // 自绘竖线光标：不依赖 xterm 在空单元格上宽度为 0 的光标节点，行尾也能稳定显示并闪烁
+    const caretEl = document.createElement("div");
+    caretEl.className = "term-caret";
+    caretEl.setAttribute("aria-hidden", "true");
+    host.appendChild(caretEl);
+    // 记录最近一次可用的单元格尺寸，供空格 / 空单元格光标节点包围盒异常时回退计算
+    let caretCellW = 0;
+    let caretCellH = 0;
+    const drawCaret = () => {
+      const hr = host.getBoundingClientRect();
+      if (hr.width <= 0 || hr.height <= 0) {
+        caretEl.style.display = "none";
+        return;
+      }
+      // xterm 隐藏光标（滚动回看、备用屏幕应用关闭光标）时不会渲染 .xterm-cursor，此时不显示自绘光标
+      const cursorEl = host.querySelector(".xterm-cursor") as HTMLElement | null;
+      if (!cursorEl) {
+        caretEl.style.display = "none";
+        return;
+      }
+      const cr = cursorEl.getBoundingClientRect();
+      if (cr.height > 0) {
+        if (cr.width > 0) {
+          caretCellW = cr.width;
+          caretCellH = cr.height;
+        }
+        // 正常情况直接跟随 xterm 光标节点，与该渲染行字体、字距和 DPI 精确对齐
+        caretEl.style.display = "block";
+        caretEl.style.left = `${cr.left - hr.left}px`;
+        caretEl.style.top = `${cr.top - hr.top}px`;
+        caretEl.style.height = `${cr.height}px`;
+        return;
+      }
+      // 空格 / 行尾空单元格上 xterm 的光标节点可能高度为 0，改用屏幕矩形与
+      // 缓冲区光标行列计算位置，保证输入空格时竖线光标仍然可见。
+      const screen = host.querySelector(".xterm-screen") as HTMLElement | null;
+      const sr = screen?.getBoundingClientRect();
+      if (!sr || sr.width <= 0 || sr.height <= 0) {
+        caretEl.style.display = "none";
+        return;
+      }
+      const cols = Math.max(1, term.cols);
+      const rows = Math.max(1, term.rows);
+      const buf = term.buffer.active;
+      const cellW = caretCellW > 0 ? caretCellW : sr.width / cols;
+      const cellH = caretCellH > 0 ? caretCellH : sr.height / rows;
+      const cx = Math.max(0, Math.min(buf.cursorX, cols - 1));
+      const cy = Math.max(0, Math.min(buf.cursorY, rows - 1));
+      caretEl.style.display = "block";
+      caretEl.style.left = `${sr.left - hr.left + cx * cellW}px`;
+      caretEl.style.top = `${sr.top - hr.top + cy * cellH}px`;
+      caretEl.style.height = `${cellH}px`;
+    };
 
     const anchorStampSentinel = (cur: number, trim: number) => {
       if (stampSentinel && !stampSentinel.isDisposed) {
@@ -332,6 +449,7 @@ export function TerminalPane({
       requestAnimationFrame(() => {
         drawScheduled = false;
         drawStamps();
+        drawCaret();
       });
     };
 
@@ -383,6 +501,7 @@ export function TerminalPane({
       term.onWriteParsed(onWriteParsed),
       term.onRender(() => scheduleDraw()),
       term.onScroll(() => scheduleDraw()),
+      term.onCursorMove(() => scheduleDraw()),
     ];
 
     // 字号变化（本面板或其它面板触发）时同步重排
@@ -534,7 +653,7 @@ export function TerminalPane({
         top = above ? cursorTop - 5 : cursorBottom + 5;
       }
       left = Math.max(8, Math.min(left, Math.max(8, rootRect.width - 340)));
-      applyHint({ ...found, left, top, above });
+      applyHint({ ...found, selected: 0, left, top, above });
     };
 
     const trackLine = (data: string) => {
@@ -1007,21 +1126,64 @@ export function TerminalPane({
     };
     window.addEventListener("acshell:terminal-insert", onInsert);
 
+    // 弹窗关闭或状态栏操作后把键盘焦点还给当前终端
+    const onFocusRequest = () => {
+      if (disposed || !activeRef.current) return;
+      const el = document.activeElement as HTMLElement | null;
+      if (el?.closest?.(".modal-mask")) return;
+      try {
+        term.focus();
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener(FOCUS_TERMINAL_EVENT, onFocusRequest);
+
+    // 应用窗口重新获得激活时，若焦点落空则交还给活动终端
+    const onWindowFocus = () => {
+      if (disposed || !activeRef.current) return;
+      const el = document.activeElement as HTMLElement | null;
+      if (el?.closest?.(".modal-mask")) return;
+      if (!el || el === document.body) {
+        try {
+          term.focus();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    window.addEventListener("focus", onWindowFocus);
+
     // macOS 用 ⌘C/⌘V；Windows / Linux 用 Ctrl+Shift+C/V，
     // 保证 Ctrl+C（SIGINT）、Ctrl+V 等原样传给远端 shell。
+    const moveHintSelection = (delta: number) => {
+      const h = hintRef.current;
+      if (!h || h.mode !== "prefix" || h.items.length === 0) return false;
+      const count = h.items.length;
+      const current = Math.max(0, Math.min(h.selected, count - 1));
+      const selected = (current + delta + count) % count;
+      applyHint({ ...h, selected });
+      return true;
+    };
+
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== "keydown") return true;
-      if (
-        e.key === "Tab" &&
-        !e.shiftKey &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey
-      ) {
+      const plainKey = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+      if (plainKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
         const h = hintRef.current;
         if (h && h.mode === "prefix" && h.items.length > 0) {
           e.preventDefault();
-          completeCommand(h.items[0].name);
+          moveHintSelection(e.key === "ArrowDown" ? 1 : -1);
+          return false;
+        }
+        return true;
+      }
+      if (e.key === "Tab" && plainKey) {
+        const h = hintRef.current;
+        if (h && h.mode === "prefix" && h.items.length > 0) {
+          const selected = h.items[h.selected] ?? h.items[0];
+          e.preventDefault();
+          completeCommand(selected.name);
           return false;
         }
         return true;
@@ -1067,6 +1229,7 @@ export function TerminalPane({
         passphrase: tab.passphrase,
         cols: term.cols,
         rows: term.rows,
+        motdEnabled: getTermMotdEnabled(),
       })
       .then((info) => {
         // 后端返回实际启动的 shell（本机终端），据此切换到 CMD / PowerShell 提示
@@ -1074,7 +1237,14 @@ export function TerminalPane({
         cbRef.current.onInfo(tab.id, info);
         cbRef.current.onStatus(tab.id, "open");
         tryFit();
-        term.focus();
+        // 后台标签页连接完成时不能抢走当前终端的键盘焦点
+        if (!disposed && canAutoFocusTerminal(activeRef.current)) {
+          try {
+            term.focus();
+          } catch {
+            /* ignore */
+          }
+        }
       })
       .catch((e) => {
         const msg = errText(e);
@@ -1086,12 +1256,15 @@ export function TerminalPane({
       disposed = true;
       window.clearTimeout(settleTimer);
       window.removeEventListener("acshell:terminal-insert", onInsert);
+      window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusRequest);
+      window.removeEventListener("focus", onWindowFocus);
       window.removeEventListener(TERM_FONT_EVENT, onFont);
       window.removeEventListener(TERM_STAMP_EVENT, onStampPref);
       window.removeEventListener(THEME_EVENT, onThemeChange);
       stampSubs.forEach((d) => d.dispose());
       if (stampSentinel && !stampSentinel.isDisposed) stampSentinel.dispose();
       stampLayer.remove();
+      caretEl.remove();
       searchSub.dispose();
       searchRef.current = null;
       offTerm();
@@ -1125,7 +1298,7 @@ export function TerminalPane({
       try {
         fit.fit();
         api.terminalResize(tab.id, term.cols, term.rows).catch(() => {});
-        term.focus();
+        if (canAutoFocusTerminal(activeRef.current)) term.focus();
       } catch {
         /* ignore */
       }
@@ -1327,6 +1500,20 @@ export function TerminalPane({
       <div
         className={`term-host${stampsOn ? " with-stamps" : ""}`}
         ref={hostRef}
+        onPointerDown={(ev) => {
+          if (ev.button !== 0 && ev.button !== 2) return;
+          const term = termRef.current;
+          if (!term) return;
+          const target = ev.target as HTMLElement | null;
+          // 点击终端内边距、空白区域时也把焦点交给 xterm 的输入框，
+          // 避免看起来在终端里却无法输入键盘字符。
+          if (target?.closest?.(".xterm-helper-textarea")) return;
+          try {
+            term.focus();
+          } catch {
+            /* ignore */
+          }
+        }}
         onContextMenu={handleContextMenu}
       />
       {active && searchOpen && (
@@ -1390,14 +1577,14 @@ export function TerminalPane({
             <>
               <div className="cmd-hint-head">
                 <span>命令提示</span>
-                <span className="cmd-hint-key">Tab 补全首项</span>
+                <span className="cmd-hint-key">↑↓ 选择 · Tab 补全</span>
               </div>
               <div className="cmd-hint-list">
                 {hint.items.map((c, i) => (
                   <button
                     key={c.name}
                     type="button"
-                    className={`cmd-hint-row ${i === 0 ? "first" : ""}`}
+                    className={`cmd-hint-row ${i === (hint.selected ?? 0) ? "selected" : ""}`}
                     onMouseDown={(e) => {
                       e.preventDefault();
                       completeRef.current(c.name);
@@ -1408,7 +1595,7 @@ export function TerminalPane({
                       <span className="cmd-hint-alias">{c.aliases.slice(0, 3).join(" / ")}</span>
                     )}
                     <span>{c.desc}</span>
-                    {i === 0 && <em>Tab</em>}
+                    {i === (hint.selected ?? 0) && <em>Tab</em>}
                   </button>
                 ))}
               </div>

@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import RFB from "@novnc/novnc";
 import type { Session, Tab, TabStatus, VncCredentials } from "../types";
 import { api, errText } from "../lib/api";
+import { getThemePalette, THEME_EVENT } from "../lib/theme";
 
 type ConnEvent = CustomEvent<{ clean?: boolean }>;
 type SecurityEvent = CustomEvent<{ status?: number; reason?: string }>;
@@ -61,7 +62,7 @@ export function VncPane({
         rfb.clipViewport = false;
         rfb.resizeSession = false;
         rfb.showDotCursor = true;
-        rfb.background = "#080b10";
+        rfb.background = getThemePalette().bg;
         rfbRef.current = rfb;
 
         rfb.addEventListener("connect", () => {
@@ -133,8 +134,14 @@ export function VncPane({
       }
     })();
 
+    const onThemeChange = () => {
+      if (rfbRef.current) rfbRef.current.background = getThemePalette().bg;
+    };
+    window.addEventListener(THEME_EVENT, onThemeChange);
+
     return () => {
       disposed = true;
+      window.removeEventListener(THEME_EVENT, onThemeChange);
       if (!ended) {
         try {
           rfb?.disconnect();

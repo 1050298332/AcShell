@@ -117,10 +117,22 @@ export function SftpPanel({
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
+  const transferBodyRef = useRef<HTMLDivElement>(null);
   const transfers = useTransfers(termId);
+  const newestTransferId = transfers.length ? transfers[transfers.length - 1].id : "";
   const activeCount = transfers.filter(
     (t) => t.status === "queued" || t.status === "running",
   ).length;
+
+  useEffect(() => {
+    if (!queueOpen) return;
+    const el = transferBodyRef.current;
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [queueOpen, transfers.length, newestTransferId]);
   const [ask, setAsk] = useState<{
     kind: "mkdir" | "rename" | "file";
     entry?: FileEntry;
@@ -603,7 +615,6 @@ export function SftpPanel({
           >
             <IconFolderPlus size={12} /> 新建文件夹
           </button>
-          <span className="sftp-toolbar-hint">右键文件有更多操作</span>
         </div>
       </div>
 
@@ -922,7 +933,7 @@ export function SftpPanel({
               清除已完成
             </button>
           </div>
-          <div className="transfer-list-body">
+          <div className="transfer-list-body" ref={transferBodyRef}>
             {transfers.length === 0 && (
               <div className="transfer-empty">暂无传输任务</div>
             )}

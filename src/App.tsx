@@ -12,9 +12,10 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import { BrandMark, Sidebar } from "./components/Sidebar";
 import { AutoHideColumn, AutoHideDock } from "./components/AutoHideDock";
-import { TerminalPane } from "./components/TerminalPane";
+import { TerminalPane, focusActiveTerminal } from "./components/TerminalPane";
 import { SftpPanel } from "./components/SftpPanel";
 import { LocalFilesPanel } from "./components/LocalFilesPanel";
 import { ForwardDialog } from "./components/ForwardDialog";
@@ -28,6 +29,7 @@ import { TabSwitcher } from "./components/TabSwitcher";
 import { KnownHostsDialog } from "./components/KnownHostsDialog";
 import { AboutDialog } from "./components/AboutDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
+import { X11StatusDialog } from "./components/X11StatusDialog";
 import { JarWorkspace } from "./components/JarWorkspace";
 import { ConfirmDialog, PromptDialog } from "./components/Modal";
 import { readClipboard, writeClipboard } from "./lib/clipboard";
@@ -44,6 +46,7 @@ import {
   IconClose,
   IconFolder,
   IconGrip,
+  IconMonitor,
   IconPlus,
   IconScrollRow,
   IconShield,
@@ -62,6 +65,7 @@ import type {
   TabStatus,
   Toast,
   VncCredentials,
+  X11Status,
 } from "./types";
 import { emptySession } from "./types";
 import { sessionSubtitle } from "./lib/format";
@@ -165,14 +169,40 @@ const SIDEBAR_MODE_KEY = "acshell.sidebar.mode";
 const FILE_SIDE_KEY = "acshell.filePanel.side";
 const FILE_MODE_KEY = "acshell.filePanel.mode";
 const AUTO_RAIL_W = 38;
+const MANAGER_DEFAULT_MIGRATED_KEY = "acshell.managerLayout.rightFilesDefault";
 type DockResizeTarget = "sidebar" | "file";
 
-function loadManagerSide(key: string): ManagerSide {
+/** 旧版本默认两个管理器都固定在左侧；未改过布局的老用户一次性迁移到新默认（连接左、文件右）。 */
+function migrateLegacyManagerDefaultLayout() {
   try {
-    return localStorage.getItem(key) === "right" ? "right" : "left";
+    if (localStorage.getItem(MANAGER_DEFAULT_MIGRATED_KEY) === "1") return;
+    const sidebarSide = localStorage.getItem(SIDEBAR_SIDE_KEY);
+    const sidebarMode = localStorage.getItem(SIDEBAR_MODE_KEY);
+    const fileSide = localStorage.getItem(FILE_SIDE_KEY);
+    const fileMode = localStorage.getItem(FILE_MODE_KEY);
+    const wasOldDefault =
+      (sidebarSide === null || sidebarSide === "left") &&
+      (sidebarMode === null || sidebarMode === "pinned") &&
+      fileSide === "left" &&
+      (fileMode === null || fileMode === "pinned");
+    if (wasOldDefault) {
+      localStorage.setItem(FILE_SIDE_KEY, "right");
+      localStorage.setItem(FILE_MODE_KEY, "pinned");
+    }
+    localStorage.setItem(MANAGER_DEFAULT_MIGRATED_KEY, "1");
   } catch {
-    return "left";
+    // 忽略禁用本地存储的情况
   }
+}
+
+function loadManagerSide(key: string, fallback: ManagerSide = "left"): ManagerSide {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === "left" || raw === "right") return raw;
+  } catch {
+    // 忽略禁用本地存储的情况
+  }
+  return fallback;
 }
 
 function loadManagerMode(key: string, legacyOpenKey?: string): ManagerMode {
@@ -270,6 +300,7 @@ function genericMenu(target: EventTarget | null): MenuItem[] {
 }
 
 export default function App() {
+  migrateLegacyManagerDefaultLayout();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -286,6 +317,10 @@ export default function App() {
   const [jarInitialPath, setJarInitialPath] = useState<string | null>(null);
   const [showCommands, setShowCommands] = useState(false);
   const [showForwards, setShowForwards] = useState(false);
+  const [showX11, setShowX11] = useState(false);
+  const [x11Status, setX11Status] = useState<X11Status | null>(null);
+  const [x11Busy, setX11Busy] = useState<"start" | "stop" | null>(null);
+  const [x11Error, setX11Error] = useState("");
   const [pendingConfigImport, setPendingConfigImport] = useState<{
     plan: ParsedConfigBackup;
     fileName: string;
@@ -301,7 +336,7 @@ export default function App() {
   });
   const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
   const [sidebarSide, setSidebarSide] = useState<ManagerSide>(() =>
-    loadManagerSide(SIDEBAR_SIDE_KEY),
+    loadManagerSide(SIDEBAR_SIDE_KEY, DEFAULT_MANAGER_LAYOUT.sessions.side),
   );
   const [sidebarMode, setSidebarMode] = useState<ManagerMode>(() =>
     loadManagerMode(SIDEBAR_MODE_KEY, SIDEBAR_OPEN_KEY),
@@ -310,7 +345,7 @@ export default function App() {
   const [fileWidth, setFileWidth] = useState(() => loadDockWidth(FILE_WIDTH_KEY));
   const [dockResizing, setDockResizing] = useState<DockResizeTarget | null>(null);
   const [filePanelSide, setFilePanelSide] = useState<ManagerSide>(() =>
-    loadManagerSide(FILE_SIDE_KEY),
+    loadManagerSide(FILE_SIDE_KEY, DEFAULT_MANAGER_LAYOUT.files.side),
   );
   const [filePanelMode, setFilePanelMode] = useState<ManagerMode>(() =>
     loadManagerMode(FILE_MODE_KEY),
@@ -396,6 +431,63 @@ export default function App() {
     }, 4600);
   }, []);
 
+  const refreshX11 = useCallback(async () => {
+    const status = await api.x11Status();
+    setX11Status(status);
+    return status;
+  }, []);
+
+  const openX11Dialog = useCallback(() => {
+    setX11Error("");
+    setShowX11(true);
+    refreshX11().catch(() => {});
+  }, [refreshX11]);
+
+  const closeX11Dialog = useCallback(() => {
+    setShowX11(false);
+    window.setTimeout(focusActiveTerminal, 0);
+  }, []);
+
+  const closeCommandsDialog = useCallback(() => {
+    setShowCommands(false);
+    window.setTimeout(focusActiveTerminal, 0);
+  }, []);
+
+  const closeForwardsDialog = useCallback(() => {
+    setShowForwards(false);
+    window.setTimeout(focusActiveTerminal, 0);
+  }, []);
+
+  const startX11 = useCallback(async () => {
+    setX11Busy("start");
+    setX11Error("");
+    try {
+      const status = await api.x11Start();
+      setX11Status(status);
+      toast(status.running ? "X 服务已开启" : "X 服务已可用", "ok");
+    } catch (e) {
+      setX11Error(errText(e));
+      refreshX11().catch(() => {});
+    } finally {
+      setX11Busy(null);
+    }
+  }, [refreshX11, toast]);
+
+  const stopX11 = useCallback(async () => {
+    setX11Busy("stop");
+    setX11Error("");
+    try {
+      const status = await api.x11Stop();
+      setX11Status(status);
+      toast("X 服务已关闭", "ok");
+    } catch (e) {
+      setX11Error(errText(e));
+      refreshX11().catch(() => {});
+    } finally {
+      setX11Busy(null);
+    }
+  }, [refreshX11, toast]);
+
   const autoDocksShareSideRef = useRef(false);
   const managerLayoutRef = useRef({
     sidebarSide,
@@ -445,6 +537,24 @@ export default function App() {
       .catch((e) => toast(errText(e), "error"))
       .finally(() => markAppReady());
   }, [toast]);
+
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    refreshX11().catch(() => {});
+    listen<X11Status>("x11://status", (event) => {
+      if (alive) setX11Status(event.payload);
+    })
+      .then((off) => {
+        if (alive) unlisten = off;
+        else off();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [refreshX11]);
 
   const patchTab = useCallback((id: string, patch: Partial<Tab>) => {
     setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
@@ -1046,6 +1156,15 @@ export default function App() {
         }
       }
       setActiveId(id);
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        activeEl.matches("input, textarea, select, [contenteditable='true']")
+      ) {
+        activeEl.blur();
+      }
+      window.setTimeout(focusActiveTerminal, 0);
+      window.setTimeout(focusActiveTerminal, 120);
     },
     [currentSplitTree, focusTabInLayout, toast],
   );
@@ -1734,6 +1853,61 @@ export default function App() {
   const activeSession = activeTab
     ? sessions.find((s) => s.id === activeTab.sessionId) || null
     : null;
+  const x11Tone = x11Status
+    ? x11Status.running
+      ? "running"
+      : x11Status.available
+        ? "idle"
+        : "missing"
+    : "loading";
+  const x11StateLabel = !x11Status
+    ? "读取中"
+    : x11Status.running
+      ? `运行中${x11Status.display ? ` ${x11Status.display}` : ""}`
+      : x11Status.available
+        ? "未启动"
+        : "不可用";
+  const x11Tip = !x11Status
+    ? "X 服务：读取中…（点击查看配置）"
+    : x11Status.running
+      ? `X 服务：运行中${x11Status.display ? ` ${x11Status.display}` : ""}${
+          x11Status.mode ? ` · ${x11Status.mode}` : ""
+        }（点击查看配置）`
+      : x11Status.available
+        ? `X 服务：未启动${
+            x11Status.detail && x11Status.detail !== "X 服务器未启动"
+              ? ` · ${x11Status.detail}`
+              : ""
+          }（点击查看配置或开启）`
+        : `X 服务：不可用${x11Status.detail ? ` · ${x11Status.detail}` : ""}（点击查看详情）`;
+  const connLabel = !activeTab
+    ? "就绪"
+    : activeTab.status === "open"
+      ? "已连接"
+      : activeTab.status === "connecting"
+        ? "连接中…"
+        : activeTab.status === "error"
+          ? "连接失败"
+          : "已断开";
+  const connTone = !activeTab
+    ? "idle"
+    : activeTab.status === "open"
+      ? "ok"
+      : activeTab.status === "connecting"
+        ? "connecting"
+        : activeTab.status === "error"
+          ? "error"
+          : "closed";
+  const connTarget = activeSession
+    ? activeSession.kind === "local"
+      ? activeSession.name
+      : sessionSubtitle(activeSession.host, activeSession.user, activeSession.port)
+    : "";
+  const connTip = !activeTab
+    ? "就绪 · 尚未打开窗口"
+    : connTarget
+      ? `${connLabel} · ${connTarget}`
+      : connLabel;
   const groups = [...new Set(sessions.map((s) => s.group.trim()).filter(Boolean))];
   const canShowFiles = Boolean(
     activeSession && (activeSession.kind === "ssh" || activeSession.kind === "local"),
@@ -1997,7 +2171,10 @@ export default function App() {
     return (
       <div
         className={`pane-head${isActive ? " active" : ""}`}
-        onClick={() => selectTab(t.id)}
+        onClick={() => {
+          selectTab(t.id);
+          window.setTimeout(focusActiveTerminal, 0);
+        }}
         onPointerDown={(ev) => startTabPointerDrag(ev, t.id)}
         onContextMenu={(ev) =>
           openContextMenu(
@@ -2052,6 +2229,22 @@ export default function App() {
             {s.user ? `${s.user}@` : ""}
             {s.host}
           </span>
+        )}
+        {s?.kind === "ssh" && s.x11 && (
+          <button
+            type="button"
+            className={`pane-x11 ${x11Tone}`}
+            title={`X11 转发已开启 · X 服务${x11StateLabel}（点击查看配置）`}
+            aria-label="查看 X 服务配置"
+            onPointerDown={(ev) => ev.stopPropagation()}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              openX11Dialog();
+            }}
+          >
+            <span className="x11-status-dot" aria-hidden="true" />
+            X11
+          </button>
         )}
         <span className="pane-spacer" />
         <button
@@ -2396,6 +2589,8 @@ export default function App() {
                 ordinal: null,
                 total: 1,
               };
+              const tabSession = sessions.find((x) => x.id === t.sessionId);
+              const tabX11 = tabSession?.kind === "ssh" && tabSession.x11;
               return (
                 <div
                   key={t.id}
@@ -2413,7 +2608,12 @@ export default function App() {
                         : " drop-before"
                       : ""
                   }`}
-                  onClick={() => selectTab(t.id)}
+                  onClick={() => {
+                    const same = t.id === activeRef.current;
+                    selectTab(t.id);
+                    if (same) focusActiveTerminal();
+                    else window.setTimeout(focusActiveTerminal, 0);
+                  }}
                   onAuxClick={(e) => {
                     if (e.button === 1) closeTab(t.id);
                   }}
@@ -2527,6 +2727,21 @@ export default function App() {
                       </span>
                     )}
                   </span>
+                  {tabX11 && (
+                    <button
+                      type="button"
+                      className={`tab-x11 ${x11Tone}`}
+                      title={`X11 转发已开启 · X 服务${x11StateLabel}（点击查看配置）`}
+                      aria-label="查看 X 服务配置"
+                      onPointerDown={(ev) => ev.stopPropagation()}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        openX11Dialog();
+                      }}
+                    >
+                      <IconMonitor size={12} aria-hidden="true" />
+                    </button>
+                  )}
                   <button
                     className="tab-close"
                     onClick={(e) => {
@@ -2594,7 +2809,10 @@ export default function App() {
                 sessions={sessions}
                 open={tabSwitcherOpen}
                 onOpenChange={setTabSwitcherOpen}
-                onSelect={selectTab}
+                onSelect={(id) => {
+                  selectTab(id);
+                  window.setTimeout(focusActiveTerminal, 0);
+                }}
                 onClose={closeTab}
               />
               <button
@@ -2636,7 +2854,10 @@ export default function App() {
                 </button>
                 <button
                   className={`sftp-entry ${filesVisible ? "on" : ""}`}
-                  onClick={() => toggleTabFiles(activeTab.id)}
+                  onClick={() => {
+                    toggleTabFiles(activeTab.id);
+                    window.setTimeout(focusActiveTerminal, 0);
+                  }}
                   title={
                     filesVisible
                       ? activeSession.kind === "ssh"
@@ -2669,6 +2890,7 @@ export default function App() {
                   </linearGradient>
                 </defs>
                 <rect
+                  className="empty-logo-frame"
                   x="72"
                   y="72"
                   width="880"
@@ -2810,17 +3032,22 @@ export default function App() {
             ))}
         </div>
 
-        <div className="statusbar">
-          <span className={activeTab?.status === "open" ? "status-ok" : ""}>
-            {activeTab
-              ? activeTab.status === "open"
-                ? "● 已连接"
-                : activeTab.status === "connecting"
-                  ? "○ 连接中…"
-                  : activeTab.status === "error"
-                    ? "● 连接失败"
-                    : "○ 已断开"
-              : "就绪"}
+        <div
+          className="statusbar"
+          onPointerDown={(ev) => {
+            const target = ev.target as HTMLElement | null;
+            // 点击状态栏非按钮区域（状态、主机、时钟、资源等）不夺走终端键盘焦点
+            if (!target?.closest?.("button")) ev.preventDefault();
+          }}
+        >
+          <span
+            className={`status-tip status-conn ${connTone}`}
+            tabIndex={0}
+            role="status"
+            aria-label={`连接状态：${connTip}`}
+            data-tip={`连接状态：${connTip}`}
+          >
+            <IconTerminal size={13} />
           </span>
           {activeSession && (
             <>
@@ -2841,8 +3068,22 @@ export default function App() {
             </>
           )}
           <span className="status-spacer" />
+          {activeSession?.kind === "ssh" && activeSession.x11 && (
+            <>
+              <span className="sep status-x11-sep" />
+              <button
+                type="button"
+                className={`status-toggle status-x11 status-tip ${x11Tone}`}
+                onClick={openX11Dialog}
+                aria-label={x11Tip}
+                data-tip={x11Tip}
+              >
+                <IconMonitor size={12} aria-hidden="true" />
+              </button>
+            </>
+          )}
           {activeSession?.kind === "ssh" && activeTab && (activeSession.forwards?.length ?? 0) > 0 && (
-            <button className="status-toggle" onClick={() => setShowForwards(true)} title="端口转发">
+            <button className="status-toggle status-forward" onClick={() => setShowForwards(true)} title="端口转发">
               转发 {activeSession.forwards.length}
             </button>
           )}
@@ -2911,7 +3152,7 @@ export default function App() {
                 );
               }, 40);
             }}
-            onClose={() => setShowCommands(false)}
+            onClose={closeCommandsDialog}
           />
         )}
 
@@ -3118,7 +3359,7 @@ export default function App() {
           termId={activeTab.id}
           session={activeSession}
           onToast={toast}
-          onClose={() => setShowForwards(false)}
+          onClose={closeForwardsDialog}
         />
       )}
 
@@ -3136,6 +3377,21 @@ export default function App() {
             setShowJar(false);
             setJarInitialPath(null);
           }}
+        />
+      )}
+
+      {showX11 && (
+        <X11StatusDialog
+          status={x11Status}
+          busy={x11Busy}
+          error={x11Error}
+          onRefresh={() => {
+            setX11Error("");
+            refreshX11().catch((e) => setX11Error(errText(e)));
+          }}
+          onStart={() => void startX11()}
+          onStop={() => void stopX11()}
+          onClose={closeX11Dialog}
         />
       )}
 

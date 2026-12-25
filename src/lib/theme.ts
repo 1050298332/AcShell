@@ -81,6 +81,32 @@ export const DEFAULT_THEME: ThemePalette = {
   panelLine: "#2a3d52",
 };
 
+export const LIGHT_THEME: ThemePalette = {
+  // 明亮主题：浅色背景、深色文字，语义色保持足够对比度
+  text: "#1a2330",
+  textDim: "#44526a",
+  muted: "#5c6b80",
+  textFaint: "#6b7a90",
+  accent: "#087459",
+  info: "#1d6fa5",
+  warn: "#a65b00",
+  danger: "#c93b3b",
+  bg: "#f6f8fb",
+  sidebarBg: "#eef2f7",
+  filesBg: "#f1f5f9",
+  tabbarBg: "#eef2f7",
+  statusBg: "#eef2f7",
+  panelBg: "#ffffff",
+  controlBg: "#ffffff",
+  hoverBg: "#dfe7f0",
+  line: "#d8e0ea",
+  lineStrong: "#bfcbda",
+  sidebarLine: "#d8e0ea",
+  filesLine: "#d8e0ea",
+  tabbarLine: "#d8e0ea",
+  panelLine: "#c4d0df",
+};
+
 function presetColors(overrides: Partial<ThemePalette>): ThemePalette {
   return { ...DEFAULT_THEME, ...overrides };
 }
@@ -92,6 +118,12 @@ export const THEME_PRESETS: ThemePreset[] = [
     name: "深海青绿",
     description: "默认配色",
     colors: DEFAULT_THEME,
+  },
+  {
+    id: "light",
+    name: "明亮日间",
+    description: "清爽浅色",
+    colors: LIGHT_THEME,
   },
   {
     id: "aurora",
@@ -270,6 +302,11 @@ function relativeLuminance(color: string): number {
   );
 }
 
+/** 根据工作区底色判断当前是否为浅色主题。 */
+export function isLightPalette(palette: ThemePalette): boolean {
+  return relativeLuminance(palette.bg || DEFAULT_THEME.bg) > 0.5;
+}
+
 export function isHexColor(value: string): boolean {
   return /^#[0-9a-fA-F]{6}$/.test(value);
 }
@@ -331,7 +368,11 @@ export function applyThemePalette(
   root: HTMLElement = document.documentElement,
 ): void {
   const next = normalizeThemePalette(palette);
+  const light = isLightPalette(next);
   const set = (name: string, value: string) => root.style.setProperty(name, value);
+
+  root.style.colorScheme = light ? "light" : "dark";
+  root.dataset.themeTone = light ? "light" : "dark";
 
   // 全局文字与语义色
   set("--text", next.text);
@@ -340,13 +381,20 @@ export function applyThemePalette(
   set("--text-faint", next.textFaint);
   set("--accent", next.accent);
   set("--accent-rgb", rgbChannels(next.accent));
-  if (next.accent === DEFAULT_THEME.accent) {
+  if (!light && next.accent === DEFAULT_THEME.accent) {
     // 默认强调色沿用原有按钮渐变与深色文字，保持初始观感不变。
     set("--accent-light", "#2fd6a5");
     set("--accent-dim", "#1f9d7d");
     set("--accent-light-hover", "#43e5b3");
     set("--accent-dim-hover", "#22be92");
     set("--accent-ink", "#04231b");
+  } else if (light) {
+    // 浅色背景上的主按钮：压低渐变亮度，保证浅色文字可读。
+    set("--accent-light", mixHex(next.accent, "#ffffff", 0.06));
+    set("--accent-dim", mixHex(next.accent, "#000000", 0.2));
+    set("--accent-light-hover", mixHex(next.accent, "#ffffff", 0.1));
+    set("--accent-dim-hover", mixHex(next.accent, "#000000", 0.14));
+    set("--accent-ink", accentInk(next.accent));
   } else {
     set("--accent-light", mixHex(next.accent, "#ffffff", 0.1));
     set("--accent-dim", mixHex(next.accent, "#000000", 0.28));
@@ -391,18 +439,38 @@ export function applyThemePalette(
   set("--tabbar-active", mixHex(next.tabbarBg, next.text, 0.14));
   set("--panel-hover", mixHex(next.panelBg, next.text, 0.07));
   set("--panel-active", mixHex(next.panelBg, next.text, 0.12));
+  const panelLight = relativeLuminance(next.panelBg) > 0.5;
   set(
     "--panel-sunken",
-    relativeLuminance(next.panelBg) < 0.35
-      ? mixHex(next.panelBg, "#000000", 0.18)
-      : mixHex(next.panelBg, "#ffffff", 0.55),
+    panelLight
+      ? mixHex(next.panelBg, next.text, 0.05)
+      : relativeLuminance(next.panelBg) < 0.35
+        ? mixHex(next.panelBg, "#000000", 0.18)
+        : mixHex(next.panelBg, "#ffffff", 0.55),
   );
   set("--bg-raised", mixHex(next.bg, next.text, 0.04));
   set("--line-hover", mixHex(next.lineStrong, next.text, 0.12));
   set("--scroll-thumb", mixHex(next.lineStrong, next.text, 0.06));
   set("--scroll-thumb-hover", mixHex(next.lineStrong, next.text, 0.2));
-  set("--modal-mask", hexToRgba(next.bg, 0.68));
+  set("--modal-mask", light ? "rgba(15, 23, 42, 0.32)" : hexToRgba(next.bg, 0.68));
   set("--term-overlay-bg", hexToRgba(next.bg, 0.94));
+
+  // 浅色主题使用更柔和的阴影；先用深色文字形成对比，避免白底上出现黑块。
+  set("--shadow-soft", light ? "rgba(15, 23, 42, 0.12)" : "rgba(0, 0, 0, 0.45)");
+  set("--shadow-pop", light ? "rgba(15, 23, 42, 0.16)" : "rgba(0, 0, 0, 0.58)");
+  set("--shadow-modal", light ? "rgba(15, 23, 42, 0.22)" : "rgba(0, 0, 0, 0.6)");
+  set("--contrast-rgb", light ? "15, 23, 42" : "255, 255, 255");
+  set("--inline-mask", light ? "rgba(15, 23, 42, 0.24)" : "rgba(0, 0, 0, 0.42)");
+  set("--drop-mask", light ? "rgba(15, 23, 42, 0.3)" : "rgba(4, 7, 11, 0.68)");
+  set(
+    "--drop-zone-bg",
+    light ? "rgba(255, 255, 255, 0.88)" : "rgba(14, 20, 29, 0.62)",
+  );
+  set("--drop-veil-bg", hexToRgba(next.bg, light ? 0.9 : 0.86));
+  set(
+    "--drop-text-shadow",
+    light ? "none" : "0 2px 12px rgba(0, 0, 0, 0.6)",
+  );
 }
 
 export function setThemePalette(palette: ThemePalette): ThemePalette {

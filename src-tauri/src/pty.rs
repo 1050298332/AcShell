@@ -74,9 +74,32 @@ pub fn open_local(shell: Option<String>, cols: u16, rows: u16) -> Result<LocalPt
     })
 }
 
-/// 持续把 PTY 输出推给前端。
-pub fn spawn_reader(app: AppHandle, term_id: String, mut reader: Box<dyn Read + Send>) {
+/// 持续把 PTY 输出推给前端。若提供启动前言（MOTD），先推送前言再读取 shell 输出。
+pub fn spawn_reader(
+    app: AppHandle,
+    term_id: String,
+    mut reader: Box<dyn Read + Send>,
+    preamble: Option<crate::motd::MotdDisplay>,
+) {
     std::thread::spawn(move || {
+        if let Some(display) = preamble {
+            let total = display.frames.len();
+            for (index, frame) in display.frames.into_iter().enumerate() {
+                if frame.is_empty() {
+                    continue;
+                }
+                let _ = app.emit(
+                    "term://data",
+                    DataPayload {
+                        term_id: term_id.clone(),
+                        data: b64(frame.as_bytes()),
+                    },
+                );
+                if index + 1 < total && display.frame_delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(display.frame_delay_ms));
+                }
+            }
+        }
         let mut buf = [0u8; 16384];
         loop {
             match reader.read(&mut buf) {

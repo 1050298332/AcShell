@@ -1,6 +1,7 @@
 //! 客户端资源使用统计：主程序（含内嵌 SSH / VNC / SFTP）加上 RDP 引擎子进程的
 //! CPU / 内存占用，系统网络实时吞吐，以及系统磁盘占用。
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -18,7 +19,7 @@ pub struct DiskStats {
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientStats {
-    /// 主程序 + RDP 引擎进程的 CPU 占用（百分比，可能超过 100 表示占满多核）
+    /// 主程序 + RDP 引擎进程的 CPU 占用（占整机 CPU 的百分比，0–100）
     pub process_cpu: f32,
     /// 主程序 + RDP 引擎进程的常驻内存（MB）
     pub process_mem_mb: u64,
@@ -57,7 +58,7 @@ fn is_pseudo_mount(_mount: &str) -> bool {
 }
 
 /// 汇总当前可用的本地磁盘，系统盘优先，其余按挂载点排序。
-fn collect_disks(disks: &Disks) -> Vec<DiskStats> {
+pub(crate) fn collect_disks(disks: &Disks) -> Vec<DiskStats> {
     let mut list: Vec<DiskStats> = Vec::new();
     for disk in disks.list() {
         let total = disk.total_space();
@@ -166,19 +167,30 @@ impl StatsMonitor {
             });
 
         let targets: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
+        // 首次观察到某进程时 sysinfo 只能给出生命周期平均值，先仅建立 CPU 基准
+        let known: HashSet<Pid> = targets
+            .iter()
+            .copied()
+            .filter(|pid| self.system.process(*pid).is_some())
+            .collect();
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&targets),
             true,
             ProcessRefreshKind::nothing().with_cpu().with_memory(),
         );
-        let mut process_cpu = 0.0f32;
+        let mut raw_process_cpu = 0.0f32;
         let mut process_mem = 0u64;
         for pid in &targets {
             if let Some(proc_) = self.system.process(*pid) {
-                process_cpu += proc_.cpu_usage();
+                if known.contains(pid) {
+                    raw_process_cpu += proc_.cpu_usage();
+                }
                 process_mem = process_mem.saturating_add(proc_.memory());
             }
         }
+        // sysinfo 的进程 CPU 以单核为 100%，换算成整机占比以与系统 CPU / 任务管理器一致
+        let cpu_count = self.system.cpus().len().max(1) as f32;
+        let process_cpu = (raw_process_cpu / cpu_count).clamp(0.0, 100.0);
 
         let disks = collect_disks(&self.disks);
         let total_mem = self.system.total_memory();

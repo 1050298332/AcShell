@@ -89,6 +89,28 @@ export function setTermTimestamps(on: boolean): boolean {
   return on;
 }
 
+/* ---------------- 终端启动 MOTD ---------------- */
+
+const MOTD_ENABLED_KEY = "acshell.termMotdEnabled";
+
+/** 新建终端时是否输出 MOTD 与系统状态摘要（默认开启，艺术字样式由应用内置固定）。 */
+export function getTermMotdEnabled(): boolean {
+  try {
+    return localStorage.getItem(MOTD_ENABLED_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function setTermMotdEnabled(on: boolean): boolean {
+  try {
+    localStorage.setItem(MOTD_ENABLED_KEY, on ? "1" : "0");
+  } catch {
+    // 忽略禁用本地存储的情况
+  }
+  return on;
+}
+
 export function toggleTermTimestamps(): boolean {
   return setTermTimestamps(!getTermTimestamps());
 }
@@ -149,7 +171,7 @@ export interface ManagerLayout {
 
 export const DEFAULT_MANAGER_LAYOUT: ManagerLayout = {
   sessions: { side: "left", mode: "pinned" },
-  files: { side: "left", mode: "pinned" },
+  files: { side: "right", mode: "pinned" },
 };
 
 export function isDefaultManagerLayout(layout: ManagerLayout): boolean {

@@ -327,10 +327,21 @@ pub fn spawn_pump(channel: Channel<Msg>, host: String, port: u16) {
     });
 }
 
-/// X11：把服务端打开的通道接到本机 X 服务器。
-#[cfg(unix)]
-pub fn spawn_x11_pump(channel: Channel<Msg>, socket: String) {
+/// X11：把服务端打开的通道接到本机 X 服务器（Unix socket 或 TCP）。
+pub fn spawn_x11_pump(channel: Channel<Msg>, endpoint: crate::x11::X11Endpoint) {
     tokio::spawn(async move {
-        let _ = pump_channel_to_unix(channel, &socket).await;
+        match endpoint {
+            #[cfg(unix)]
+            crate::x11::X11Endpoint::Unix(path) => {
+                if let Err(e) = pump_channel_to_unix(channel, &path).await {
+                    eprintln!("[acshell] X11 通道转发失败（{path}）：{e}");
+                }
+            }
+            crate::x11::X11Endpoint::Tcp { host, port } => {
+                if let Err(e) = pump_channel_to_tcp(channel, &host, port).await {
+                    eprintln!("[acshell] X11 通道转发失败（{host}:{port}）：{e}");
+                }
+            }
+        }
     });
 }
