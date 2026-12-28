@@ -319,7 +319,7 @@ export default function App() {
   const [showForwards, setShowForwards] = useState(false);
   const [showX11, setShowX11] = useState(false);
   const [x11Status, setX11Status] = useState<X11Status | null>(null);
-  const [x11Busy, setX11Busy] = useState<"start" | "stop" | null>(null);
+  const [x11Busy, setX11Busy] = useState<"start" | "stop" | "install" | null>(null);
   const [x11Error, setX11Error] = useState("");
   const [pendingConfigImport, setPendingConfigImport] = useState<{
     plan: ParsedConfigBackup;
@@ -480,6 +480,21 @@ export default function App() {
       const status = await api.x11Stop();
       setX11Status(status);
       toast("X 服务已关闭", "ok");
+    } catch (e) {
+      setX11Error(errText(e));
+      refreshX11().catch(() => {});
+    } finally {
+      setX11Busy(null);
+    }
+  }, [refreshX11, toast]);
+
+  const installX11 = useCallback(async () => {
+    setX11Busy("install");
+    setX11Error("");
+    try {
+      const status = await api.x11InstallXquartz();
+      setX11Status(status);
+      toast("官方 XQuartz 已安装，可开启 X 服务或重新测试", "ok");
     } catch (e) {
       setX11Error(errText(e));
       refreshX11().catch(() => {});
@@ -3391,6 +3406,7 @@ export default function App() {
           }}
           onStart={() => void startX11()}
           onStop={() => void stopX11()}
+          onInstall={() => void installX11()}
           onClose={closeX11Dialog}
         />
       )}

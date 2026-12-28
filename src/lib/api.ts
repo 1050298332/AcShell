@@ -142,6 +142,7 @@ export const api = {
   x11Status: () => invoke<X11Status>("x11_status"),
   x11Start: () => invoke<X11Status>("x11_start"),
   x11Stop: () => invoke<X11Status>("x11_stop"),
+  x11InstallXquartz: () => invoke<X11Status>("x11_install_xquartz"),
   x11Test: () => invoke<X11TestResult>("x11_test"),
 
   openUrl: (url: string) => invoke<void>("open_url", { url }),

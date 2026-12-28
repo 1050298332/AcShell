@@ -3,6 +3,7 @@ import { Modal } from "./Modal";
 import { api, errText } from "../lib/api";
 import { writeClipboard } from "../lib/clipboard";
 import { IconArchive, IconKey, IconMonitor, IconPalette, IconSettings, IconShield, IconTerminal } from "./Icons";
+import type { X11Status } from "../types";
 import {
   DEFAULT_THEME,
   getThemePalette,
@@ -286,6 +287,12 @@ export function SettingsDialog({
   const [x11TestOk, setX11TestOk] = useState<boolean | null>(null);
   const [x11TestOutput, setX11TestOutput] = useState("");
   const [x11Copied, setX11Copied] = useState(false);
+  const [x11Status, setX11Status] = useState<X11Status | null>(null);
+  const [x11Installing, setX11Installing] = useState(false);
+  const [x11InstallNotice, setX11InstallNotice] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const riskCommandsDefault =
     riskSettings.commands.length === DEFAULT_COMMAND_RISK_COMMANDS.length &&
     riskSettings.commands.every((c, i) => c === DEFAULT_COMMAND_RISK_COMMANDS[i]);
@@ -353,7 +360,7 @@ export function SettingsDialog({
   };
 
   const runX11Test = async () => {
-    if (x11Testing) return;
+    if (x11Testing || x11Installing) return;
     setX11Testing(true);
     setX11TestOk(null);
     setX11TestOutput("");
@@ -362,11 +369,30 @@ export function SettingsDialog({
       const result = await api.x11Test();
       setX11TestOk(result.ok);
       setX11TestOutput(result.output);
+      setX11Status(result.status);
     } catch (e) {
       setX11TestOk(false);
       setX11TestOutput(`测试调用失败：${errText(e)}`);
     } finally {
       setX11Testing(false);
+    }
+  };
+
+  const installX11 = async () => {
+    if (x11Installing || x11Testing) return;
+    setX11Installing(true);
+    setX11InstallNotice(null);
+    try {
+      const status = await api.x11InstallXquartz();
+      setX11Status(status);
+      setX11InstallNotice({
+        ok: true,
+        text: "官方 XQuartz 已安装完成，可点击「测试 X 服务启动」验证；若系统提示需要重新登录 macOS，请重新登录后再测试。",
+      });
+    } catch (e) {
+      setX11InstallNotice({ ok: false, text: errText(e) });
+    } finally {
+      setX11Installing(false);
     }
   };
 
@@ -379,6 +405,20 @@ export function SettingsDialog({
       })
       .catch(() => setX11Copied(false));
   };
+
+  useEffect(() => {
+    if (section !== "x11") return;
+    let alive = true;
+    api
+      .x11Status()
+      .then((status) => {
+        if (alive) setX11Status(status);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [section]);
 
   useEffect(() => {
     const onFont = (ev: Event) => setTermScale((ev as CustomEvent<number>).detail);
@@ -875,10 +915,38 @@ export function SettingsDialog({
               <div className="settings-section">
                 <div className="settings-section-title">X 服务启动测试</div>
                 <div className="settings-section-desc">
-                  X 服务可以独立启动，不必先连接服务器。Windows 使用随包内置 yserver，macOS 管理本机
-                  XQuartz，Linux 使用系统 X11 / XWayland。测试会启动 X 服务（若尚未运行）并执行一次
-                  X11 握手与认证检查，失败时输出完整诊断和日志，可直接复制反馈。
+                  X 服务可以独立启动，不必先连接服务器。Windows 使用随包内置 yserver；macOS
+                  管理本机 XQuartz，随包附带官方签名/公证的安装包，可一键安装；Linux 使用系统 X11 /
+                  XWayland。测试会启动 X 服务（若尚未运行）并执行一次 X11
+                  握手与认证检查，失败时输出完整诊断和日志，可直接复制反馈。
                 </div>
+                {x11Status?.canInstall && (
+                  <div className="settings-card">
+                    <div className="settings-row">
+                      <div className="settings-row-text">
+                        <div className="settings-row-label">安装内置 XQuartz（macOS）</div>
+                        <div className="settings-row-hint">
+                          随包附带官方 XQuartz 2.8.7 安装包，无需手动下载；点击后由系统请求管理员授权并完成安装。
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn primary x11-test-btn"
+                        onClick={() => void installX11()}
+                        disabled={x11Installing || x11Testing}
+                      >
+                        {x11Installing ? "正在安装…" : "安装内置 XQuartz"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {x11InstallNotice && (
+                  <div
+                    className={`x11-install-msg ${x11InstallNotice.ok ? "ok" : "fail"}`}
+                  >
+                    {x11InstallNotice.text}
+                  </div>
+                )}
                 <div className="settings-card">
                   <div className="settings-row">
                     <div className="settings-row-text">
@@ -893,7 +961,7 @@ export function SettingsDialog({
                       type="button"
                       className="btn primary x11-test-btn"
                       onClick={() => void runX11Test()}
-                      disabled={x11Testing}
+                      disabled={x11Testing || x11Installing}
                     >
                       {x11Testing ? "正在测试…" : "测试 X 服务启动"}
                     </button>

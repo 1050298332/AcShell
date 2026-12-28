@@ -1,25 +1,31 @@
 #!/usr/bin/env node
 /**
- * 准备内置 X Server 组件（仅 Windows 需要随包附带 yserver）。
+ * 准备内置 X Server 组件：
+ * - Windows 随包附带 yserver、xkb、lavapipe 与 Vulkan Loader；
+ * - macOS 随包附带官方签名/公证的 XQuartz 安装包，由 AcShell 一键安装；
+ * - Linux 使用系统 X11 / XWayland，无需随包组件。
  *
  * 用法：
  *   node scripts/prepare-xserver.mjs
  *   node scripts/prepare-xserver.mjs --platform windows-x64
+ *   node scripts/prepare-xserver.mjs --target aarch64-apple-darwin
  *   node scripts/prepare-xserver.mjs --target x86_64-pc-windows-msvc --force
  *
  * Tauri 构建钩子会自动注入 TAURI_ENV_TARGET_TRIPLE / TAURI_ENV_PLATFORM，
- * 因此 `npm run tauri build` 无需手动传参。macOS 使用本机 XQuartz、Linux 使用
- * 系统 X11 / XWayland，不需要下载该组件，脚本会直接跳过。
+ * 因此 `npm run tauri build` 无需手动传参。脚本会清理其他平台的旧资源，避免
+ * Windows 与 macOS 资源互相打进安装包。
  *
  * 生成结果：
  *   src-tauri/resources/xserver/windows/   yserver.exe、xauth.exe、xkb/、
  *                                          lavapipe/、vulkan-1.dll、许可证
+ *   src-tauri/resources/xserver/macos/     XQuartz-2.8.7.pkg、LICENSE.txt
  */
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   createWriteStream,
   existsSync,
   mkdirSync,
@@ -39,12 +45,19 @@ const ROOT = resolve(SCRIPT_DIR, "..");
 const RESOURCES_DIR = join(ROOT, "src-tauri", "resources");
 const XSERVER_DIR = join(RESOURCES_DIR, "xserver");
 const TARGET_DIR = join(XSERVER_DIR, "windows");
+const MACOS_DIR = join(XSERVER_DIR, "macos");
 const CACHE_DIR = join(ROOT, "src-tauri", ".cache", "xserver");
 const LICENSE_SRC_DIR = join(ROOT, "src-tauri", "licenses");
 
 const YSERVER_VERSION = "1.10.0";
 const MESA_VERSION = "26.3.2";
 const VULKAN_LOADER_VERSION = "1.4.370.0";
+const XQUARTZ_VERSION = "2.8.7";
+const XQUARTZ_PACKAGE = {
+  file: `XQuartz-${XQUARTZ_VERSION}.pkg`,
+  url: `https://github.com/XQuartz/XQuartz/releases/download/XQuartz-${XQUARTZ_VERSION}/XQuartz-${XQUARTZ_VERSION}.pkg`,
+  sha256: "025cde5c3541950b7f12ba9cf04861892d500b3b3072a622302bc20764e2fce6",
+};
 const PACKAGES = {
   x64: {
     arch: "x86_64",
@@ -274,12 +287,42 @@ function copyIfExists(src, dest) {
   return true;
 }
 
+async function prepareMacosXquartz() {
+  mkdirSync(CACHE_DIR, { recursive: true });
+  const pkgPath = await ensureArchive(XQUARTZ_PACKAGE, `XQuartz ${XQUARTZ_VERSION}`);
+  rmSync(TARGET_DIR, { recursive: true, force: true });
+  mkdirSync(MACOS_DIR, { recursive: true });
+  const dest = join(MACOS_DIR, XQUARTZ_PACKAGE.file);
+  if (!existsSync(dest) || sha256File(dest) !== XQUARTZ_PACKAGE.sha256) {
+    log(`复制内置 XQuartz ${XQUARTZ_VERSION} 安装包到 ${MACOS_DIR}`);
+    copyFileSync(pkgPath, dest);
+  } else {
+    log(`内置 XQuartz ${XQUARTZ_VERSION} 安装包已就绪，跳过复制。`);
+  }
+  const licenseSrc = join(LICENSE_SRC_DIR, "xquartz.txt");
+  if (!existsSync(licenseSrc)) {
+    throw new Error("缺少许可证文件：src-tauri/licenses/xquartz.txt");
+  }
+  copyFileSync(licenseSrc, join(MACOS_DIR, "LICENSE.txt"));
+  if (sha256File(dest) !== XQUARTZ_PACKAGE.sha256) {
+    throw new Error(`内置 XQuartz 安装包校验失败：${dest}`);
+  }
+  log(`内置 XQuartz ${XQUARTZ_VERSION}（官方签名/公证安装包）准备完成。`);
+}
+
 async function main() {
   const triple = resolveTarget();
   mkdirSync(XSERVER_DIR, { recursive: true });
 
-  if (!triple.includes("windows")) {
-    log(`目标平台 ${triple} 使用本机 X 服务，无需内置 yserver，跳过。`);
+  if (triple.includes("windows")) {
+    rmSync(MACOS_DIR, { recursive: true, force: true });
+  } else if (triple.includes("darwin") || triple.startsWith("macos")) {
+    await prepareMacosXquartz();
+    return;
+  } else {
+    rmSync(TARGET_DIR, { recursive: true, force: true });
+    rmSync(MACOS_DIR, { recursive: true, force: true });
+    log(`目标平台 ${triple} 使用系统 X11 / XWayland，无需随包附带 X Server 组件。`);
     return;
   }
 

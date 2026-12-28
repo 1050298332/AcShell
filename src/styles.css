@@ -8233,6 +8233,26 @@ body.pointer-dragging .left-dock-resizer {
   color: var(--warn);
 }
 
+.x11-install-msg {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  font-size: calc(11px * var(--ui-scale, 1));
+  line-height: 1.6;
+  user-select: text;
+}
+
+.x11-install-msg.ok {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.x11-install-msg.fail {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
 .x11-test-output {
   margin: 0;
   padding: 10px 12px;

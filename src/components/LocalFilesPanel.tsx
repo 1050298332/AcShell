@@ -7,7 +7,7 @@ import { writeClipboard } from "../lib/clipboard";
 import { formatSize } from "../lib/format";
 import { archiveStem, isArchiveName } from "../lib/archive";
 import { getFileClip, setFileClip, useFileClip, type FileClip } from "../lib/fileClip";
-import { enqueueDownload, useTransfers } from "../lib/transfers";
+import { enqueueDownload, useDoneDownloads } from "../lib/transfers";
 import { PromptDialog } from "./Modal";
 import { copyToClipboard, openContextMenu, type MenuItem } from "./ContextMenu";
 import { TextEditorDialog } from "./TextEditorDialog";
@@ -122,7 +122,7 @@ export function LocalFilesPanel({
   } | null>(null);
 
   const clip = useFileClip();
-  const transfers = useTransfers();
+  const transfers = useDoneDownloads();
 
   const pathRef = useRef(path);
   pathRef.current = path;

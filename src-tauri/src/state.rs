@@ -36,6 +36,12 @@ pub struct SshHandle {
     /// 跳板机连接，必须和目标连接同生命周期
     pub _jump: Option<ClientHandle>,
     pub sftp: tokio::sync::Mutex<Option<Arc<SftpSession>>>,
+    /// 后台建立的独立 SFTP 连接句柄（仅用于保持连接存活，避免 SFTP 流量挤占终端连接）
+    pub _sftp_conn: Mutex<Option<ClientHandle>>,
+    /// 独立 SFTP 连接初始化结果；首次传输前等待一次，完成或失败后置空
+    pub sftp_init: tokio::sync::Mutex<
+        Option<tokio::sync::oneshot::Receiver<Option<(ClientHandle, Arc<SftpSession>)>>>,
+    >,
     /// 正在运行的端口转发：规则 id -> (规则, 任务)
     pub forwards: Mutex<HashMap<String, (Forward, Task)>>,
     /// -R 转发的规则表，供 handler 查询

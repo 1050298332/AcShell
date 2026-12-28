@@ -31,9 +31,23 @@ let items: TransferItem[] = [];
 let running = 0;
 const listeners = new Set<() => void>();
 let bridge: Promise<void> | null = null;
+let progressTimer = 0;
 
 function notify() {
+  if (progressTimer) {
+    window.clearTimeout(progressTimer);
+    progressTimer = 0;
+  }
   for (const l of listeners) l();
+}
+
+/** 进度事件按约 10fps 合并通知，避免多任务同时上传时高频重渲染文件面板 */
+function notifyProgress() {
+  if (progressTimer) return;
+  progressTimer = window.setTimeout(() => {
+    progressTimer = 0;
+    for (const l of listeners) l();
+  }, 100);
 }
 
 function subscribe(fn: () => void) {
@@ -50,6 +64,27 @@ export function useTransfers(termId?: string): TransferItem[] {
     return subscribe(() => setSnap(items.slice()));
   }, []);
   return termId ? snap.filter((t) => t.termId === termId) : snap;
+}
+
+/** 只订阅已完成的下载任务，上传进度变化不会触发本机文件面板重渲染 */
+export function useDoneDownloads(): TransferItem[] {
+  const pick = () =>
+    items.filter((t) => t.kind === "download" && t.status === "done");
+  const [snap, setSnap] = useState<TransferItem[]>(pick);
+  useEffect(() => {
+    const update = () => {
+      const next = pick();
+      setSnap((prev) =>
+        prev.length === next.length &&
+        prev.every((p, i) => p.id === next[i].id && p.status === next[i].status)
+          ? prev
+          : next,
+      );
+    };
+    update();
+    return subscribe(update);
+  }, []);
+  return snap;
 }
 
 function ensureBridge(): Promise<void> {
@@ -75,7 +110,8 @@ function ensureBridge(): Promise<void> {
         item.message = p.message || "传输失败";
         item.finishedAt = Date.now();
       }
-      notify();
+      if (p.state === "progress") notifyProgress();
+      else notify();
     }).then(() => undefined);
   }
   return bridge;

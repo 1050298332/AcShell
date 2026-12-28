@@ -10,7 +10,7 @@ AcShell 是一个免费开源的跨平台终端工作台，支持 SSH、SFTP、V
 
 ### 连接与终端
 
-- 支持 SSH / SFTP、RDP、VNC 和本机终端。连接可以分组、标记颜色和搜索，SSH 还支持跳板机、端口转发和 X11。X11 转发自带跨平台 X Server：Windows 随包内置 yserver（多窗口、剪贴板同步和随机 Cookie 认证），macOS 自动管理本机 XQuartz，Linux 复用桌面会话的 X11 / XWayland；未检测到 X 服务器时会给出提示。可在「设置 → X 服务」中独立测试启动并复制失败诊断；启用 X11 的终端标签会显示 X 服务标识，点击可查看配置与状态，并手动开启或关闭 X Server。
+- 支持 SSH / SFTP、RDP、VNC 和本机终端。连接可以分组、标记颜色和搜索，SSH 还支持跳板机、端口转发和 X11。X11 转发自带跨平台 X Server：Windows 随包内置 yserver（多窗口、剪贴板同步和随机 Cookie 认证），macOS 随包附带官方签名/公证的 XQuartz 安装包，可在界面中一键安装（需要管理员授权）后自动管理本机 XQuartz，Linux 复用桌面会话的 X11 / XWayland；未检测到 X 服务器时会给出提示。可在「设置 → X 服务」中独立测试启动并复制失败诊断；启用 X11 的终端标签会显示 X 服务标识，点击可查看配置与状态，并手动开启或关闭 X Server。
 - 终端支持多标签、查找和行时间戳。时间戳在命令回车后记录实际执行时间，正在输入的行不显示。
 - 输入命令时会显示中文说明和常用命令速查，可用 ↑↓ 选择候选项、Tab 补全选中项。速查内置 Linux / macOS、Windows CMD、PowerShell 三套命令，也会读取当前 Shell 中可用的命令。支持收藏命令、自定义快捷片段，以及 `nohup java -jar`、`tail -f`、端口占用排查等示例。片段里的 `{host}`、`{user}`、`{port}` 会按当前会话替换，点击后只插入终端，不自动执行。
 - 高风险命令发送前会弹窗确认。默认对 `rm`、`sh`、`bash` 等命令进行二次确认，可在「设置 → 安全确认」中增删命令或关闭功能。确认框里显示的命令与实际执行的命令一致，Tab 补全、历史命令、光标编辑、多行粘贴和速查插入都会经过检查；如果终端回显超时、无法确认命令内容，也会先弹确认而不是直接执行。这个检查只是辅助提醒，不能代替自己的判断。
@@ -40,7 +40,7 @@ AcShell 是一个免费开源的跨平台终端工作台，支持 SSH、SFTP、V
 
 ## 下载
 
-安装包和 SHA-256 校验文件在 Releases 页面提供，不提交到仓库。当前版本 `0.2.2`，提供 macOS（Apple Silicon）`dmg` 和 Windows `x64` 安装包。
+安装包和 SHA-256 校验文件在 Releases 页面提供，不提交到仓库。当前版本 `0.2.3`，提供 macOS（Apple Silicon）`dmg` 和 Windows `x64` 安装包。
 
 - [Gitee Releases](https://gitee.com/zhao_yunmeng/ac-shell/releases)
 - [GitHub Releases](https://github.com/1050298332/AcShell/releases)

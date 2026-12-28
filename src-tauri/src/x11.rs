@@ -12,6 +12,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -66,6 +69,8 @@ pub struct X11Status {
     pub pid: Option<u32>,
     pub can_start: bool,
     pub can_stop: bool,
+    /// macOS 缺少 XQuartz 且随包附带官方安装包时，可由 AcShell 一键安装
+    pub can_install: bool,
     /// 窗口 / 显示模式（例如多窗口、XQuartz、系统桌面）
     pub mode: String,
     /// 当前 X 服务器启用的配置项
@@ -90,6 +95,8 @@ struct ActiveServer {
     kind: String,
     source: String,
     bundled: bool,
+    /// true 表示进程由 AcShell 启动；false 表示复用用户已运行的实例
+    managed: bool,
     display: u32,
     endpoint: X11Endpoint,
     auth_path: Option<PathBuf>,
@@ -101,6 +108,7 @@ struct ActiveServer {
     mode: String,
     options: Vec<String>,
     auto_stop: bool,
+    detail: String,
 }
 
 impl ActiveServer {
@@ -151,12 +159,18 @@ impl X11Service {
     /// 关闭并清理由 AcShell 启动的 X 服务器；应用退出时调用。
     pub fn stop_silent(&mut self) {
         self.users.clear();
+        let active = self.active.take();
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(
+                &mut child,
+                active.as_ref().map(|a| a.kind.as_str()).unwrap_or(""),
+                active.as_ref().and_then(|a| a.auth_path.as_deref()),
+            );
         }
-        if let Some(active) = self.active.take() {
-            active.cleanup_files();
+        if let Some(active) = active {
+            if active.managed {
+                active.cleanup_files();
+            }
         }
         self.last_error = None;
         self.last_diagnostics.clear();
@@ -211,7 +225,7 @@ impl X11Service {
             && self
                 .active
                 .as_ref()
-                .map(|active| active.auto_stop)
+                .map(|active| active.managed && active.auto_stop)
                 .unwrap_or(false);
         if should_stop {
             let _ = self.stop(app);
@@ -242,7 +256,7 @@ impl X11Service {
                 platform: platform_name().to_string(),
                 available: true,
                 running: true,
-                managed: true,
+                managed: active.managed,
                 bundled: active.bundled,
                 server_kind: active.kind.clone(),
                 source: active.source.clone(),
@@ -254,11 +268,12 @@ impl X11Service {
                     .map(|p| p.display().to_string()),
                 pid: active.pid,
                 can_start: false,
-                can_stop: true,
+                can_stop: active.managed,
+                can_install: false,
                 mode: active.mode.clone(),
                 options: active.options.clone(),
                 auto_stop: active.auto_stop,
-                detail: "X 服务器运行中".to_string(),
+                detail: active.detail.clone(),
                 hint: platform_hint(&active.kind),
             };
         }
@@ -283,6 +298,7 @@ impl X11Service {
                 pid: None,
                 can_start: true,
                 can_stop: false,
+                can_install: false,
                 mode: mode_for_kind(&plan.kind),
                 options: options_for_kind(&plan.kind),
                 auto_stop: false,
@@ -292,29 +308,33 @@ impl X11Service {
                     .unwrap_or_else(|| "X 服务器未启动".to_string()),
                 hint: platform_hint(&plan.kind),
             },
-            None => X11Status {
-                platform: platform_name().to_string(),
-                available: false,
-                running: false,
-                managed: false,
-                bundled: false,
-                server_kind: String::new(),
-                source: "missing".to_string(),
-                display: String::new(),
-                endpoint: String::new(),
-                auth_file: None,
-                pid: None,
-                can_start: false,
-                can_stop: false,
-                mode: String::new(),
-                options: Vec::new(),
-                auto_stop: false,
-                detail: self
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| missing_detail().to_string()),
-                hint: missing_hint().to_string(),
-            },
+            None => {
+                let can_install = can_install_xquartz(app);
+                X11Status {
+                    platform: platform_name().to_string(),
+                    available: false,
+                    running: false,
+                    managed: false,
+                    bundled: false,
+                    server_kind: String::new(),
+                    source: "missing".to_string(),
+                    display: String::new(),
+                    endpoint: String::new(),
+                    auth_file: None,
+                    pid: None,
+                    can_start: false,
+                    can_stop: false,
+                    can_install,
+                    mode: String::new(),
+                    options: Vec::new(),
+                    auto_stop: false,
+                    detail: self
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| missing_detail().to_string()),
+                    hint: macos_missing_hint(can_install),
+                }
+            }
         }
     }
 
@@ -385,17 +405,38 @@ impl X11Service {
                 ));
             }
             #[cfg(target_os = "macos")]
-            for rel in [
-                "xserver/macos/XQuartz.app/Contents/MacOS/Xquartz",
-                "xserver/macos/bin/XQuartz",
-                "xserver/macos/XQuartz",
-            ] {
-                let cand = root.join(rel);
-                diag.push(format!(
-                    "检查 {}：{}",
-                    cand.display(),
-                    if cand.is_file() { "存在" } else { "不存在" }
-                ));
+            {
+                for rel in [
+                    "xserver/macos/XQuartz-2.8.7.pkg",
+                    "xserver/macos/XQuartz.pkg",
+                    "xserver/macos/bin/Xquartz",
+                    "xserver/macos/Xquartz",
+                    "xserver/macos/XQuartz.app/Contents/MacOS/X11.bin",
+                ] {
+                    let cand = root.join(rel);
+                    diag.push(format!(
+                        "检查 {}：{}",
+                        cand.display(),
+                        if cand.is_file() { "存在" } else { "不存在" }
+                    ));
+                }
+                for path in [
+                    Path::new("/opt/X11/bin/Xquartz"),
+                    Path::new("/Applications/Utilities/XQuartz.app"),
+                    Path::new("/Applications/Utilities/XQuartz.app/Contents/MacOS/X11.bin"),
+                ] {
+                    diag.push(format!(
+                        "检查 {}：{}",
+                        path.display(),
+                        if path.is_file() {
+                            "文件存在"
+                        } else if path.is_dir() {
+                            "目录存在"
+                        } else {
+                            "不存在"
+                        }
+                    ));
+                }
             }
             let _ = root;
         }
@@ -415,7 +456,8 @@ impl X11Service {
         let plan = match detect_plan(root) {
             Some(plan) => plan,
             None => {
-                let msg = format!("{}。{}", missing_detail(), missing_hint());
+                let hint = macos_missing_hint(can_install_xquartz(app));
+                let msg = format!("{}。{}", missing_detail(), hint);
                 diag.push("未检测到可用的 X 服务器组件。".to_string());
                 self.last_diagnostics = diag.join("\n");
                 self.last_error = Some(missing_detail().to_string());
@@ -435,7 +477,14 @@ impl X11Service {
         if let Some(parent) = plan.executable.parent() {
             if plan.kind == "yserver" {
                 let xkb = parent.join("xkb");
-                diag.push(format!("XKB 目录：{}（存在={}）", xkb.display(), xkb.is_dir()));
+                diag.push(format!(
+                    "XKB 目录：{}（存在={}；将以相对路径 xkb 传给 yserver，兼容非 ASCII 安装目录）",
+                    xkb.display(),
+                    xkb.is_dir()
+                ));
+                if !plan.executable.to_string_lossy().is_ascii() {
+                    diag.push("安装路径包含非 ASCII 字符：已使用相对 XKB 数据根目录并生成 UTF-8 绝对路径的 lavapipe 清单。".to_string());
+                }
             }
             let lav = parent.join("lavapipe");
             diag.push(format!("lavapipe 目录：{}（存在={}）", lav.display(), lav.is_dir()));
@@ -455,6 +504,56 @@ impl X11Service {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if plan.kind == "XQuartz" {
+            let auth_dir = self.data_dir.join("x11");
+            if let Some(existing) = find_reusable_xquartz_session(&auth_dir) {
+                let mut options = options_for_kind("XQuartz");
+                options.push("复用本机已有 XQuartz 实例".to_string());
+                diag.push(format!(
+                    "检测到可复用的已有 XQuartz：显示号 :{}，端点 {}，PID={}",
+                    existing.display,
+                    existing.endpoint.label(),
+                    existing
+                        .pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "未知".to_string())
+                ));
+                self.last_diagnostics = diag.join("\n");
+                self.last_error = None;
+                self.active = Some(ActiveServer {
+                    kind: "XQuartz".to_string(),
+                    source: "installed".to_string(),
+                    bundled: false,
+                    managed: false,
+                    display: existing.display,
+                    endpoint: existing.endpoint,
+                    auth_path: None,
+                    log_path: None,
+                    lavapipe_manifest: None,
+                    cookie: existing.cookie,
+                    pid: existing.pid,
+                    mode: mode_for_kind("XQuartz"),
+                    options,
+                    auto_stop: false,
+                    detail: "正在复用本机已有的 XQuartz 显示（不是由 AcShell 启动，也不会被自动关闭）".to_string(),
+                });
+                return Ok(self.status(app));
+            }
+            if let Err(msg) = validate_xquartz_socket_dir(Path::new("/tmp/.X11-unix")) {
+                diag.push(format!("XQuartz 目录检查失败：{msg}"));
+                self.last_diagnostics = diag.join("\n");
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+            if let Err(msg) = terminate_stale_xquartz(&auth_dir) {
+                diag.push(format!("清理残留 XQuartz 失败：{msg}"));
+                self.last_diagnostics = diag.join("\n");
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        }
+
         let display = pick_display_number();
         let auth_dir = self.data_dir.join("x11");
         let auth_path = auth_dir.join(format!("Xauthority-{display}"));
@@ -467,11 +566,6 @@ impl X11Service {
             return Err(msg);
         }
         diag.push(format!("认证文件：{}", auth_path.display()));
-
-        #[cfg(target_os = "macos")]
-        if plan.kind == "XQuartz" {
-            let _ = fs::create_dir_all("/tmp/.X11-unix");
-        }
 
         let endpoint = match plan.kind.as_str() {
             "XQuartz" => {
@@ -565,6 +659,7 @@ impl X11Service {
                                 ));
                                 diag.push(format!("第二次启动日志：\n{fallback_log}"));
                             }
+                            append_failure_diagnostics(&plan.kind, display, &auth_path, &mut diag);
                             let msg = format!(
                                 "{first_err}；使用内置软件渲染（lavapipe）重试仍失败：{fallback_err}"
                             );
@@ -579,6 +674,7 @@ impl X11Service {
                         }
                     }
                 } else {
+                    append_failure_diagnostics(&plan.kind, display, &auth_path, &mut diag);
                     self.last_diagnostics = diag.join("\n");
                     self.last_error = Some(first_err.clone());
                     let _ = fs::remove_file(&auth_path);
@@ -602,6 +698,7 @@ impl X11Service {
             kind: plan.kind.clone(),
             source: plan.source,
             bundled: plan.bundled,
+            managed: true,
             display,
             endpoint,
             auth_path: Some(auth_path),
@@ -612,6 +709,7 @@ impl X11Service {
             mode: mode_for_kind(&plan.kind),
             options,
             auto_stop: !manual,
+            detail: "X 服务器运行中".to_string(),
         });
         self.child = Some(child);
         Ok(self.status(app))
@@ -718,7 +816,11 @@ impl X11Service {
         }
         out.push_str("\n测试结论：通过，X 服务可独立启动并接受连接。\n");
         if !was_running {
-            out.push_str("说明：测试启动的 X 服务会保持运行，可供 X11 转发会话直接使用。\n");
+            if status.managed {
+                out.push_str("说明：测试启动的 X 服务会保持运行，可供 X11 转发会话直接使用。\n");
+            } else {
+                out.push_str("说明：已检测并复用本机已有的 XQuartz 实例，测试不会停止该实例。\n");
+            }
         }
         append_status_report(&mut out, &status);
         let final_status = self.status(app);
@@ -741,14 +843,27 @@ impl X11Service {
         if self.active.is_none() && self.child.is_none() {
             return Ok(self.status(app));
         }
+        if let Some(active) = &self.active {
+            if !active.managed {
+                return Err(
+                    "当前正在复用本机已有的 XQuartz 实例，AcShell 不会停止或强制结束该进程"
+                        .to_string(),
+                );
+            }
+        }
         self.users.clear();
         let active = self.active.take();
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(
+                &mut child,
+                active.as_ref().map(|a| a.kind.as_str()).unwrap_or(""),
+                active.as_ref().and_then(|a| a.auth_path.as_deref()),
+            );
         }
         if let Some(active) = active {
-            active.cleanup_files();
+            if active.managed {
+                active.cleanup_files();
+            }
         }
         self.last_error = None;
         self.last_diagnostics.clear();
@@ -756,6 +871,13 @@ impl X11Service {
     }
 
     fn reap_lost(&mut self, _app: &AppHandle) {
+        if let Some(active) = &self.active {
+            if !active.managed && !endpoint_ready(&active.endpoint) {
+                self.active = None;
+                self.users.clear();
+                self.last_error = Some("已复用的本机 XQuartz 显示已关闭".to_string());
+            }
+        }
         let exited = match self.child.as_mut() {
             Some(child) => match child.try_wait() {
                 Ok(Some(status)) => Some(status.to_string()),
@@ -768,7 +890,10 @@ impl X11Service {
             self.child = None;
             self.users.clear();
             if let Some(active) = self.active.take() {
-                active.cleanup_files();
+                terminate_orphans_for_active(&active);
+                if active.managed {
+                    active.cleanup_files();
+                }
             }
             self.last_error = Some(format!("X 服务器进程已退出（{info}）"));
         }
@@ -811,7 +936,7 @@ fn options_for_kind(kind: &str) -> Vec<String> {
         items.push("多窗口".to_string());
         items.push("剪贴板同步".to_string());
         items.push("MIT-MAGIC-COOKIE-1 认证".to_string());
-        items.push("仅本机回环 TCP".to_string());
+        items.push("TCP 监听（端口 6000+显示号）".to_string());
         items.push("Vulkan 不兼容时自动回退软件渲染".to_string());
     } else if kind == "VcXsrv" || kind == "Xming" {
         items.push("多窗口".to_string());
@@ -832,9 +957,9 @@ fn options_for_kind(kind: &str) -> Vec<String> {
 
 fn platform_hint(kind: &str) -> String {
     if kind == "yserver" {
-        "内置 yserver：优先使用硬件 Vulkan，驱动不兼容时自动回退到内置软件渲染；首次启动时 Windows 防火墙可能弹出网络授权提示，允许本机回环访问即可。".to_string()
+        "内置 yserver：优先使用硬件 Vulkan，驱动不兼容时自动回退到内置软件渲染；首次启动时 Windows 防火墙可能弹出网络授权提示，请允许本机 / 专用网络访问（AcShell 仅连接 127.0.0.1）。".to_string()
     } else if kind == "XQuartz" {
-        "使用本机 XQuartz；远端图形窗口会作为 XQuartz 窗口显示在桌面上。".to_string()
+        "使用本机 XQuartz；若检测到已运行且可读取认证的 XQuartz 显示，AcShell 会直接复用且不会关闭它。".to_string()
     } else if kind == "VcXsrv" || kind == "Xming" {
         "使用本机安装的 X 服务器；远端图形窗口会显示在桌面上。".to_string()
     } else if cfg!(target_os = "linux") {
@@ -846,7 +971,7 @@ fn platform_hint(kind: &str) -> String {
 
 fn missing_detail() -> &'static str {
     if cfg!(target_os = "macos") {
-        "未检测到 XQuartz（/opt/X11/bin/Xquartz）"
+        "未检测到可用的 XQuartz（缺少 /opt/X11/bin/Xquartz）"
     } else if cfg!(windows) {
         "未找到内置 X 服务器组件（yserver）"
     } else {
@@ -856,12 +981,159 @@ fn missing_detail() -> &'static str {
 
 fn missing_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "请安装 XQuartz（https://www.xquartz.org）后重试；安装完成后可在终端 X11 标识中手动启动。"
+        "未找到随包内置的 XQuartz 安装包，请重新安装 AcShell，或从 https://www.xquartz.org 手动安装完整 XQuartz（应包含 /opt/X11/bin/Xquartz 和 /Applications/Utilities/XQuartz.app）。"
     } else if cfg!(windows) {
         "请重新安装 AcShell 以恢复内置 X 服务器组件，或安装 VcXsrv / Xming 作为替代。"
     } else {
         "请确认当前处于图形桌面会话，并已设置 DISPLAY（X11 或 XWayland）。"
     }
+}
+
+fn macos_missing_hint(can_install: bool) -> String {
+    if cfg!(target_os = "macos") && can_install {
+        "未检测到 XQuartz。可点击「安装内置 XQuartz」自动安装随包附带的官方签名/公证 XQuartz 2.8.7（需要管理员授权），安装完成后即可启动 X 服务。".to_string()
+    } else {
+        missing_hint().to_string()
+    }
+}
+
+#[cfg(target_os = "macos")]
+const XQUARTZ_BUNDLED_PKG_FILE: &str = "XQuartz-2.8.7.pkg";
+#[cfg(target_os = "macos")]
+const XQUARTZ_BUNDLED_PKG_SHA256: &str =
+    "025cde5c3541950b7f12ba9cf04861892d500b3b3072a622302bc20764e2fce6";
+
+#[cfg(target_os = "macos")]
+fn bundled_xquartz_pkg_path(app: &AppHandle) -> Option<PathBuf> {
+    let root = resource_root(app)?;
+    for rel in [
+        format!("xserver/macos/{XQUARTZ_BUNDLED_PKG_FILE}"),
+        "xserver/macos/XQuartz.pkg".to_string(),
+    ] {
+        let path = root.join(rel);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn xquartz_installed() -> bool {
+    Path::new("/opt/X11/bin/Xquartz").is_file()
+        && Path::new("/Applications/Utilities/XQuartz.app").is_dir()
+}
+
+fn can_install_xquartz(app: &AppHandle) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        !xquartz_installed() && bundled_xquartz_pkg_path(app).is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(target_os = "macos")]
+fn verify_bundled_xquartz_pkg(pkg: &Path) -> Result<(), String> {
+    let output = Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(pkg)
+        .output()
+        .map_err(|e| format!("校验内置 XQuartz 安装包失败：{e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "校验内置 XQuartz 安装包失败".to_string()
+        } else {
+            format!("校验内置 XQuartz 安装包失败：{err}")
+        });
+    }
+    let actual = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if actual != XQUARTZ_BUNDLED_PKG_SHA256 {
+        return Err(format!(
+            "内置 XQuartz 安装包校验失败（期望 {XQUARTZ_BUNDLED_PKG_SHA256}，实际 {actual}），请重新安装 AcShell。"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn truncate_install_error(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= 600 {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(600).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn install_bundled_xquartz(app: &AppHandle) -> Result<(), String> {
+    if xquartz_installed() {
+        return Ok(());
+    }
+    let pkg = bundled_xquartz_pkg_path(app).ok_or_else(|| {
+        "未找到随包内置的 XQuartz 安装包（xserver/macos/XQuartz-2.8.7.pkg），请重新下载安装 AcShell。"
+            .to_string()
+    })?;
+    verify_bundled_xquartz_pkg(&pkg)?;
+
+    let shell_cmd = format!(
+        "/usr/sbin/installer -pkg {} -target / && /bin/mkdir -p /tmp/.X11-unix && /usr/sbin/chown root:wheel /tmp/.X11-unix && /bin/chmod 1777 /tmp/.X11-unix",
+        shell_single_quote(&pkg.to_string_lossy())
+    );
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        applescript_escape(&shell_cmd)
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("无法调用系统安装授权：{e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let combined = if !stderr.is_empty() { stderr } else { stdout };
+        let lower = combined.to_lowercase();
+        if combined.contains("-128")
+            || lower.contains("cancel")
+            || combined.contains("取消")
+            || combined.contains("已取消")
+        {
+            return Err("已取消安装内置 XQuartz（需要管理员授权）。".to_string());
+        }
+        let detail = truncate_install_error(&combined);
+        return Err(if detail.is_empty() {
+            "安装内置 XQuartz 失败：系统安装器返回错误".to_string()
+        } else {
+            format!("安装内置 XQuartz 失败：{detail}")
+        });
+    }
+    if !xquartz_installed() {
+        return Err(
+            "安装命令已完成，但未检测到 /opt/X11/bin/Xquartz 与 XQuartz.app。请重新登录 macOS 后重试，或手动安装随包附带的 XQuartz 安装包。"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn resource_root(app: &AppHandle) -> Option<PathBuf> {
@@ -959,11 +1231,7 @@ fn detect_plan(root: Option<PathBuf>) -> Option<ServerPlan> {
 
     if cfg!(target_os = "macos") {
         if let Some(root) = &root {
-            for rel in [
-                "xserver/macos/XQuartz.app/Contents/MacOS/Xquartz",
-                "xserver/macos/bin/Xquartz",
-                "xserver/macos/Xquartz",
-            ] {
+            for rel in ["xserver/macos/bin/Xquartz", "xserver/macos/Xquartz"] {
                 let exe = root.join(rel);
                 if exe.is_file() {
                     return Some(ServerPlan {
@@ -1041,6 +1309,13 @@ fn create_lavapipe_runtime_manifest(
     Ok(path)
 }
 
+/// yserver 的 xkb 数据目录存在时，固定返回相对可执行文件目录的路径。
+/// Windows 下 libxkbcommon 通过 ANSI CRT 打开路径，绝对路径含中文等非 ASCII
+/// 字符会失败；相对路径配合工作目录可绕过该限制。
+fn relative_xkb_root(parent: &Path) -> Option<&'static str> {
+    parent.join("xkb").is_dir().then_some("xkb")
+}
+
 /// 启动 X 服务器进程并等待端口就绪；失败时清理进程并返回带日志末尾的错误。
 fn spawn_and_wait_xserver(
     plan: &ServerPlan,
@@ -1089,9 +1364,12 @@ fn spawn_and_wait_xserver(
     if plan.kind == "yserver" {
         cmd.env("YSERVER_AUTH", auth_path);
         if let Some(parent) = plan.executable.parent() {
-            let xkb = parent.join("xkb");
-            if xkb.is_dir() {
-                cmd.env("XKB_CONFIG_ROOT", xkb);
+            if let Some(root) = relative_xkb_root(parent) {
+                // 必须传相对路径：libxkbcommon 在 Windows 上用 CRT 的 ANSI
+                // getenv/stat 读取该变量，绝对路径一旦包含中文等非 ASCII
+                // 字符就会找不到 xkb 数据，导致键盘映射初始化失败并退出。
+                // 进程工作目录已切到安装目录，相对路径 "xkb" 始终可解析。
+                cmd.env("XKB_CONFIG_ROOT", root);
             }
         }
         if let Some(icd) = lavapipe_icd {
@@ -1129,7 +1407,9 @@ fn spawn_and_wait_xserver(
         .map_err(|e| format!("启动 {} 失败：{e}", plan.executable.display()))?;
 
     // 等待 X 服务器开始监听；期间若进程提前退出，把日志末尾作为错误提示。
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // XQuartz 的 stub 自身最多会等待约 10 秒再通过 LaunchServices 启动 app，
+    // 因此给它更长的启动窗口；yserver 的 lavapipe 软件渲染初始化也可能较慢。
+    let deadline = Instant::now() + xserver_start_timeout(&plan.kind);
     let mut ready = false;
     while Instant::now() < deadline {
         if endpoint_ready(endpoint) {
@@ -1138,40 +1418,726 @@ fn spawn_and_wait_xserver(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let log_tail = read_log_tail(log_path);
-                let msg = if log_tail.is_empty() {
+                terminate_orphans_for_auth(&plan.kind, Some(auth_path));
+                let detail = failure_log_excerpt(&plan.kind, log_path);
+                let msg = if detail.is_empty() {
                     format!("X 服务器启动后立即退出（{status}）")
                 } else {
-                    format!("X 服务器启动失败（{status}）：{log_tail}")
+                    format!("X 服务器启动失败（{status}）：{detail}")
                 };
                 return Err(msg);
             }
             Ok(None) => {}
             Err(e) => {
                 let msg = format!("检查 X 服务器进程失败：{e}");
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child(&mut child, &plan.kind, Some(auth_path));
                 return Err(msg);
             }
         }
         std::thread::sleep(Duration::from_millis(80));
     }
     if !ready {
-        let log_tail = read_log_tail(log_path);
-        let msg = if log_tail.is_empty() {
+        let detail = failure_log_excerpt(&plan.kind, log_path);
+        let msg = if detail.is_empty() {
             format!("等待 {} 启动超时（{}）", plan.kind, endpoint.label())
         } else {
             format!(
-                "等待 {} 启动超时（{}）：{log_tail}",
+                "等待 {} 启动超时（{}）：{detail}",
                 plan.kind,
                 endpoint.label()
             )
         };
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_child(&mut child, &plan.kind, Some(auth_path));
         return Err(msg);
     }
     Ok(child)
+}
+
+fn xserver_start_timeout(kind: &str) -> Duration {
+    match kind {
+        "XQuartz" => Duration::from_secs(25),
+        "yserver" => Duration::from_secs(30),
+        _ => Duration::from_secs(10),
+    }
+}
+
+fn failure_log_excerpt(kind: &str, log_path: &Path) -> String {
+    let file_tail = read_log_tail(log_path);
+    let platform_tail = platform_log_tail(kind);
+    match (file_tail.is_empty(), platform_tail.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => file_tail,
+        (true, false) => platform_tail,
+        (false, false) => format!("{file_tail} | {platform_tail}"),
+    }
+}
+
+fn platform_log_tail(kind: &str) -> String {
+    #[cfg(target_os = "macos")]
+    if kind == "XQuartz" {
+        let raw = xquartz_system_logs(30);
+        let lines: Vec<&str> = raw
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+        let start = lines.len().saturating_sub(4);
+        let mut text = lines[start..].join(" | ");
+        if text.chars().count() > 320 {
+            text = text
+                .chars()
+                .skip(text.chars().count() - 320)
+                .collect::<String>();
+        }
+        return text;
+    }
+    let _ = kind;
+    String::new()
+}
+
+fn append_failure_diagnostics(
+    kind: &str,
+    display: u32,
+    _auth_path: &Path,
+    diag: &mut Vec<String>,
+) {
+    #[cfg(target_os = "macos")]
+    if kind == "XQuartz" {
+        diag.push("--- XQuartz 统一日志（最近 60 秒）---".to_string());
+        let logs = xquartz_system_logs(60);
+        if logs.is_empty() {
+            diag.push("（未读取到 XQuartz 统一日志；XQuartz stub 日志写入系统日志，普通 stdout 文件可能为空）".to_string());
+        } else {
+            let lines: Vec<&str> = logs.lines().collect();
+            let start = lines.len().saturating_sub(120);
+            diag.push(lines[start..].join("\n"));
+        }
+        diag.push("--- XQuartz 相关进程 ---".to_string());
+        let procs = list_xquartz_processes();
+        if procs.is_empty() {
+            diag.push("（当前没有 XQuartz / X11 进程）".to_string());
+        } else {
+            for proc in procs {
+                diag.push(format!("PID {} {} {}", proc.pid, proc.name, proc.args));
+            }
+        }
+        diag.push(format!(
+            "显示锁 /tmp/.X{display}-lock：{}",
+            if fs::symlink_metadata(format!("/tmp/.X{display}-lock")).is_ok() {
+                "存在"
+            } else {
+                "不存在"
+            }
+        ));
+        diag.push(format!(
+            "显示套接字 /tmp/.X11-unix/X{display}：{}",
+            if fs::symlink_metadata(format!("/tmp/.X11-unix/X{display}")).is_ok() {
+                "存在"
+            } else {
+                "不存在"
+            }
+        ));
+    }
+    let _ = (kind, display, _auth_path, diag);
+}
+
+fn terminate_orphans_for_active(active: &ActiveServer) {
+    if active.managed {
+        terminate_orphans_for_auth(&active.kind, active.auth_path.as_deref());
+    }
+}
+
+fn terminate_orphans_for_auth(kind: &str, auth_path: Option<&Path>) {
+    #[cfg(target_os = "macos")]
+    if kind == "XQuartz" {
+        if let Some(path) = auth_path {
+            terminate_xquartz_processes_for_auth(path, None, Duration::from_secs(5));
+        }
+    }
+    let _ = (kind, auth_path);
+}
+
+/// 结束 AcShell 启动的子进程。macOS 上 XQuartz 的 stub 需要先收到 SIGTERM，
+/// 由它通知真正的 XQuartz.app 退出；直接 SIGKILL stub 会留下占用 bootstrap
+/// 服务的孤儿 app，导致后续启动永久卡住。
+fn terminate_child(child: &mut Child, kind: &str, auth_path: Option<&Path>) {
+    #[cfg(target_os = "macos")]
+    if kind == "XQuartz" {
+        let display = auth_path.and_then(display_from_xauthority_name);
+        // 记录停止前 X 服务器锁文件中的 PID（通常是 X11.bin app 本体），
+        // 以便即使锁文件/套接字随后被清理也能定位到这个受管实例。
+        let known_pid = display.and_then(read_x_display_lock_pid);
+        let pid = child.id();
+        let _ = send_signal(pid, libc::SIGTERM);
+        let exited = wait_child_timeout(child, Duration::from_secs(5));
+        if !exited {
+            let _ = send_signal(pid, libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(path) = auth_path {
+            terminate_xquartz_processes_for_auth(
+                path,
+                known_pid,
+                Duration::from_secs(5),
+            );
+        } else if let Some(display) = display {
+            terminate_xquartz_for_session(
+                Some(display),
+                None,
+                known_pid,
+                Duration::from_secs(5),
+            );
+        }
+        return;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    #[cfg(target_os = "macos")]
+    terminate_orphans_for_auth(kind, auth_path);
+    let _ = (kind, auth_path);
+}
+
+#[cfg(target_os = "macos")]
+fn wait_child_timeout(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn send_signal(pid: u32, signal: libc::c_int) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    // SAFETY: kill(2) 只向指定 PID 发送信号，不涉及内存访问。
+    unsafe { libc::kill(pid as libc::pid_t, signal) == 0 }
+}
+
+#[cfg(target_os = "macos")]
+fn pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    // SAFETY: signal 0 只探测进程是否存在，不发送实际信号。
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+struct XQuartzProc {
+    pid: u32,
+    name: String,
+    args: String,
+}
+
+#[cfg(target_os = "macos")]
+fn parse_ps_processes(output: &str) -> Vec<XQuartzProc> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((pid_str, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((name, args)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let args = args.trim_start();
+        if name.is_empty() || args.is_empty() {
+            continue;
+        }
+        out.push(XQuartzProc {
+            pid,
+            name: name.to_string(),
+            args: args.to_string(),
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn is_xquartz_process_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "xquartz" | "x11" | "x11.bin" | "x11.sh"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn list_xquartz_processes() -> Vec<XQuartzProc> {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-axww", "-o", "pid=,ucomm=,args="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_ps_processes(&text)
+        .into_iter()
+        .filter(|proc| is_xquartz_process_name(&proc.name))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn xquartz_display_from_args(args: &str) -> Option<u32> {
+    for token in args.split_whitespace() {
+        let Some(rest) = token.strip_prefix(':') else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            if let Ok(display) = digits.parse::<u32>() {
+                return Some(display);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn terminate_xquartz_pids(pids: &[u32], timeout: Duration) {
+    let current = std::process::id();
+    let targets: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|&pid| pid != current)
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    for &pid in &targets {
+        let _ = send_signal(pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !targets.iter().any(|&pid| pid_alive(pid)) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    for &pid in &targets {
+        if pid_alive(pid) {
+            let _ = send_signal(pid, libc::SIGKILL);
+        }
+    }
+    let kill_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < kill_deadline {
+        if !targets.iter().any(|&pid| pid_alive(pid)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn parse_x_display_lock_pid(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
+}
+
+#[cfg(target_os = "macos")]
+fn read_lock_file_pid(path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_x_display_lock_pid(&raw)
+}
+
+#[cfg(target_os = "macos")]
+fn read_x_display_lock_pid(display: u32) -> Option<u32> {
+    read_lock_file_pid(Path::new(&format!("/tmp/.X{display}-lock")))
+}
+
+#[cfg(target_os = "macos")]
+fn display_from_xauthority_name(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?;
+    name.strip_prefix("Xauthority-")?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn collect_x_lock_owners() -> Vec<(u32, u32)> {
+    let mut owners = Vec::new();
+    for display in 0u32..=255 {
+        if let Some(pid) = read_x_display_lock_pid(display) {
+            owners.push((display, pid));
+        }
+    }
+    owners
+}
+
+#[cfg(target_os = "macos")]
+fn collect_proc_pids(procs: &[XQuartzProc]) -> HashSet<u32> {
+    procs.iter().map(|proc| proc.pid).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn x_display_socket_ready(display: u32) -> bool {
+    endpoint_ready(&X11Endpoint::Unix(format!("/tmp/.X11-unix/X{display}")))
+}
+
+/// 仅删除确认已经没有存活 XQuartz 进程持有、且无法连接的显示锁 / 套接字，
+/// 避免残留文件长期占用显示号或阻塞下次 XQuartz 启动。
+/// 若锁文件中的 PID 仍对应存活进程，或套接字仍可连接，则保留文件。
+#[cfg(target_os = "macos")]
+fn cleanup_x_display_paths(
+    lock_path: &Path,
+    socket_path: &Path,
+    socket_ready: bool,
+    active_procs: &HashSet<u32>,
+) {
+    if socket_ready {
+        return;
+    }
+    let lock_pid = read_lock_file_pid(lock_path);
+    if lock_pid.is_some_and(|pid| active_procs.contains(&pid)) {
+        return;
+    }
+    let _ = fs::remove_file(lock_path);
+    if let Ok(meta) = fs::symlink_metadata(socket_path) {
+        let ft = meta.file_type();
+        if ft.is_socket() || ft.is_symlink() {
+            let _ = fs::remove_file(socket_path);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_x_display_files_if_stale(display: u32, active_procs: &HashSet<u32>) {
+    let lock = format!("/tmp/.X{display}-lock");
+    let socket = format!("/tmp/.X11-unix/X{display}");
+    cleanup_x_display_paths(
+        Path::new(&lock),
+        Path::new(&socket),
+        x_display_socket_ready(display),
+        active_procs,
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn terminate_xquartz_for_session(
+    display: Option<u32>,
+    auth_path: Option<&Path>,
+    known_pid: Option<u32>,
+    timeout: Duration,
+) {
+    let procs = list_xquartz_processes();
+    let lock_owners = collect_x_lock_owners();
+    let needle = auth_path.map(|p| p.to_string_lossy().into_owned());
+    let mut targets = Vec::new();
+    for proc in &procs {
+        let by_args = needle
+            .as_deref()
+            .is_some_and(|needle| proc.args.contains(needle));
+        let by_display = display.is_some_and(|display| {
+            xquartz_display_from_args(&proc.args) == Some(display)
+                || lock_owners
+                    .iter()
+                    .any(|(lock_display, pid)| *lock_display == display && *pid == proc.pid)
+        });
+        let by_known = known_pid == Some(proc.pid);
+        if by_args || by_display || by_known {
+            targets.push(proc.pid);
+        }
+    }
+    terminate_xquartz_pids(&targets, timeout);
+    if let Some(display) = display {
+        let remaining = collect_proc_pids(&list_xquartz_processes());
+        cleanup_x_display_files_if_stale(display, &remaining);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn terminate_xquartz_processes_for_auth(
+    auth_path: &Path,
+    known_pid: Option<u32>,
+    timeout: Duration,
+) {
+    terminate_xquartz_for_session(
+        display_from_xauthority_name(auth_path),
+        Some(auth_path),
+        known_pid,
+        timeout,
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn xquartz_system_logs(last_seconds: u32) -> String {
+    let predicate =
+        r#"process == "Xquartz" OR process == "X11" OR process == "X11.bin" OR process == "XQuartz""#;
+    let last = format!("{last_seconds}s");
+    let Ok(output) = Command::new("/usr/bin/log")
+        .args([
+            "show",
+            "--last",
+            &last,
+            "--style",
+            "compact",
+            "--predicate",
+            predicate,
+        ])
+        .output()
+    else {
+        return String::new();
+    };
+    if !output.status.success() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[cfg(target_os = "macos")]
+struct ReusableXQuartz {
+    display: u32,
+    endpoint: X11Endpoint,
+    cookie: String,
+    pid: Option<u32>,
+}
+
+#[cfg(target_os = "macos")]
+fn auth_dir_files(auth_dir: &Path) -> Vec<(u32, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(auth_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(display) = display_from_xauthority_name(&path) else {
+            continue;
+        };
+        out.push((display, path));
+    }
+    out.sort_by_key(|(display, _)| *display);
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn find_reusable_xquartz_session(auth_dir: &Path) -> Option<ReusableXQuartz> {
+    let procs = list_xquartz_processes();
+    let lock_owners = collect_x_lock_owners();
+    let mut auth_paths = xauthority_paths();
+    for (_, path) in auth_dir_files(auth_dir) {
+        if !auth_paths.contains(&path) {
+            auth_paths.push(path);
+        }
+    }
+    for display in 0u32..=255 {
+        let socket = format!("/tmp/.X11-unix/X{display}");
+        let Ok(meta) = fs::symlink_metadata(&socket) else {
+            continue;
+        };
+        if !meta.file_type().is_socket() {
+            continue;
+        }
+        let endpoint = X11Endpoint::Unix(socket);
+        if !endpoint_ready(&endpoint) {
+            continue;
+        }
+        for auth_path in &auth_paths {
+            let Ok(raw) = fs::read(auth_path) else {
+                continue;
+            };
+            if raw.len() > 1024 * 1024 {
+                continue;
+            }
+            let Some(cookie) = parse_xauthority(&raw, display) else {
+                continue;
+            };
+            if x11_handshake(&endpoint, &cookie).is_ok() {
+                let pid = procs
+                    .iter()
+                    .find(|proc| {
+                        xquartz_display_from_args(&proc.args) == Some(display)
+                            || lock_owners
+                                .iter()
+                                .any(|(lock_display, lock_pid)| {
+                                    *lock_display == display && *lock_pid == proc.pid
+                                })
+                    })
+                    .map(|proc| proc.pid);
+                return Some(ReusableXQuartz {
+                    display,
+                    endpoint,
+                    cookie,
+                    pid,
+                });
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn validate_xquartz_socket_dir(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            validate_x11_socket_dir_meta(
+                path,
+                ft.is_dir(),
+                ft.is_symlink(),
+                meta.uid(),
+                meta.mode() & 0o7777,
+            )
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "缺少 XQuartz 所需的 {} 目录（XQuartz 不能用普通用户身份自行创建）。修复命令：sudo mkdir -p -m 1777 {} && sudo chown root:wheel {} && sudo chmod 1777 {}；若尚未安装，请从 https://www.xquartz.org 安装并先启动一次 XQuartz。",
+            path.display(),
+            path.display(),
+            path.display(),
+            path.display()
+        )),
+        Err(e) => Err(format!(
+            "无法检查 XQuartz 所需目录 {}：{e}。修复命令：sudo mkdir -p -m 1777 {} && sudo chown root:wheel {} && sudo chmod 1777 {}",
+            path.display(),
+            path.display(),
+            path.display(),
+            path.display()
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XQuartzProcClass {
+    /// 有可连接的显示套接字，属于健康实例；不能强杀
+    Healthy,
+    /// 明确由 AcShell 先前启动但已无可用显示，可安全清理
+    StaleManaged,
+    /// 非 AcShell 启动且显示未就绪，不主动结束，返回提示
+    ExternalNotReady,
+}
+
+#[cfg(target_os = "macos")]
+fn classify_xquartz_proc(
+    proc: &XQuartzProc,
+    lock_owners: &[(u32, u32)],
+    ready_displays: &[u32],
+    auth_dir: &Path,
+    auth_displays: &HashSet<u32>,
+) -> (Option<u32>, XQuartzProcClass) {
+    let display = xquartz_display_from_args(&proc.args).or_else(|| {
+        lock_owners
+            .iter()
+            .find(|(_, pid)| *pid == proc.pid)
+            .map(|(display, _)| *display)
+    });
+    let live = match display {
+        Some(display) => ready_displays.contains(&display),
+        // X11.bin 可能只带 --listenonly 启动且尚未写入锁文件映射；
+        // 只要系统里有可连接的 XQuartz 显示，就不能把它当作残留进程。
+        None => !ready_displays.is_empty(),
+    };
+    if live {
+        return (display, XQuartzProcClass::Healthy);
+    }
+    let marker = auth_dir.to_string_lossy();
+    let by_args = proc.args.contains("Xauthority-") && proc.args.contains(marker.as_ref());
+    let by_display_auth = display.is_some_and(|display| auth_displays.contains(&display));
+    if by_args || by_display_auth {
+        (display, XQuartzProcClass::StaleManaged)
+    } else {
+        (display, XQuartzProcClass::ExternalNotReady)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn terminate_stale_xquartz(auth_dir: &Path) -> Result<(), String> {
+    let lock_owners = collect_x_lock_owners();
+    let mut ready_displays = Vec::new();
+    for display in 0u32..=255 {
+        let socket = format!("/tmp/.X11-unix/X{display}");
+        if fs::symlink_metadata(&socket).is_ok() && x_display_socket_ready(display) {
+            ready_displays.push(display);
+        }
+    }
+    let auth_displays: HashSet<u32> = auth_dir_files(auth_dir)
+        .into_iter()
+        .map(|(display, _)| display)
+        .collect();
+    let procs = list_xquartz_processes();
+    let mut stale_pids = Vec::new();
+    let mut healthy = Vec::new();
+    let mut external = Vec::new();
+    for proc in &procs {
+        let (display, class) = classify_xquartz_proc(
+            proc,
+            &lock_owners,
+            &ready_displays,
+            auth_dir,
+            &auth_displays,
+        );
+        match class {
+            XQuartzProcClass::Healthy => healthy.push((proc, display)),
+            XQuartzProcClass::StaleManaged => stale_pids.push(proc.pid),
+            XQuartzProcClass::ExternalNotReady => external.push((proc, display)),
+        }
+    }
+    if !healthy.is_empty() {
+        let list = healthy
+            .iter()
+            .map(|(proc, display)| {
+                let where_ = display
+                    .map(|display| format!("，显示 :{display}"))
+                    .unwrap_or_default();
+                format!("PID {} {}{}", proc.pid, proc.name, where_)
+            })
+            .collect::<Vec<_>>()
+            .join("；");
+        return Err(format!(
+            "检测到正在运行的 XQuartz 实例（{list}），但无法从 XAUTHORITY、~/.Xauthority 或 AcShell 临时认证文件读取其 Cookie 进行复用；AcShell 不会强制结束已有实例，请先从菜单栏退出 XQuartz 后重试。"
+        ));
+    }
+    if !external.is_empty() {
+        let list = external
+            .iter()
+            .map(|(proc, display)| {
+                let where_ = display
+                    .map(|display| format!("，显示 :{display}"))
+                    .unwrap_or_default();
+                format!("PID {} {}{}", proc.pid, proc.name, where_)
+            })
+            .collect::<Vec<_>>()
+            .join("；");
+        return Err(format!(
+            "检测到尚未就绪或异常的 XQuartz 进程（{list}）；AcShell 不会强制结束非 AcShell 启动的实例，请稍候重试，或先从菜单栏退出 XQuartz。"
+        ));
+    }
+    if !stale_pids.is_empty() {
+        terminate_xquartz_pids(&stale_pids, Duration::from_secs(5));
+    }
+    let remaining = collect_proc_pids(&list_xquartz_processes());
+    for display in 0u32..=255 {
+        cleanup_x_display_files_if_stale(display, &remaining);
+    }
+    Ok(())
 }
 
 fn linux_status(last_error: Option<String>) -> X11Status {
@@ -1194,6 +2160,7 @@ fn linux_status(last_error: Option<String>) -> X11Status {
                 pid: None,
                 can_start: false,
                 can_stop: false,
+                can_install: false,
                 mode: mode_for_kind("system"),
                 options: options_for_kind("system"),
                 auto_stop: false,
@@ -1221,6 +2188,7 @@ fn linux_status(last_error: Option<String>) -> X11Status {
             pid: None,
             can_start: false,
             can_stop: false,
+            can_install: false,
             mode: mode_for_kind("system"),
             options: options_for_kind("system"),
             auto_stop: false,
@@ -1276,16 +2244,56 @@ fn pick_display_number() -> u32 {
     for n in 10u32..100 {
         let port = 6000u16.saturating_add(n as u16);
         let tcp_free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
-        let sock_free = if cfg!(unix) {
-            !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
-        } else {
-            true
-        };
-        if tcp_free && sock_free {
+        if tcp_free && !display_socket_or_lock_exists(n) {
             return n;
         }
     }
     10
+}
+
+fn display_socket_or_lock_exists(display: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let socket = format!("/tmp/.X11-unix/X{display}");
+        let lock = format!("/tmp/.X{display}-lock");
+        // 用 symlink_metadata 避免把断链等异常残留误判为空闲显示号。
+        if fs::symlink_metadata(&socket).is_ok() || fs::symlink_metadata(&lock).is_ok() {
+            return true;
+        }
+    }
+    let _ = display;
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn validate_x11_socket_dir_meta(
+    path: &Path,
+    is_dir: bool,
+    is_symlink: bool,
+    uid: u32,
+    mode: u32,
+) -> Result<(), String> {
+    if is_symlink || !is_dir {
+        return Err(format!(
+            "{} 不是真实目录（可能是符号链接或普通文件）；XQuartz 要求 root 属主、权限 1777 的目录。修复命令：sudo rm -f {} && sudo mkdir -p -m 1777 {} && sudo chown root:wheel {} && sudo chmod 1777 {}",
+            path.display(),
+            path.display(),
+            path.display(),
+            path.display(),
+            path.display()
+        ));
+    }
+    if uid != 0 || mode != 0o1777 {
+        return Err(format!(
+            "{} 当前属主 uid={}、权限={:04o}，XQuartz 要求 root 属主且权限 1777。修复命令：sudo chown root:wheel {} && sudo chmod 1777 {}",
+            path.display(),
+            uid,
+            mode,
+            path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn endpoint_ready(endpoint: &X11Endpoint) -> bool {
@@ -1756,6 +2764,36 @@ pub async fn x11_stop(
 }
 
 #[tauri::command]
+pub async fn x11_install_xquartz(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<X11Status, String> {
+    let service = state.x11.clone();
+    let handle = app.clone();
+    let install = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            install_bundled_xquartz(&handle)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &handle;
+            Err("只有 macOS 支持安装内置 XQuartz。".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("安装内置 XQuartz 任务失败：{e}"))?;
+    install?;
+    let status = {
+        let mut guard = service.lock().unwrap();
+        guard.last_error = None;
+        guard.status(&app)
+    };
+    let _ = app.emit(X11_STATUS_EVENT, &status);
+    Ok(status)
+}
+
+#[tauri::command]
 pub async fn x11_test(app: AppHandle, state: State<'_, AppState>) -> Result<X11TestResult, String> {
     let service = state.x11.clone();
     let handle = app.clone();
@@ -1988,5 +3026,213 @@ mod tests {
         let err = x11_handshake(&endpoint, cookie).unwrap_err();
         assert!(err.contains("bad cookie"), "{err}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn xkb_root_stays_relative_for_unicode_install_paths() {
+        let dir = std::env::temp_dir().join(format!("acshell-中文路径-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("xkb")).unwrap();
+        assert_eq!(relative_xkb_root(&dir), Some("xkb"));
+        assert!(relative_xkb_root(&dir.join("missing")).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn start_timeouts_allow_for_xquartz_bootstrap_and_lavapipe() {
+        assert!(xserver_start_timeout("XQuartz") >= Duration::from_secs(20));
+        assert!(xserver_start_timeout("yserver") >= Duration::from_secs(20));
+        assert_eq!(xserver_start_timeout("VcXsrv"), Duration::from_secs(10));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn validates_x11_socket_dir_owner_and_mode() {
+        let path = Path::new("/tmp/.X11-unix");
+        assert!(validate_x11_socket_dir_meta(path, true, false, 0, 0o1777).is_ok());
+        assert!(validate_x11_socket_dir_meta(path, true, false, 501, 0o1777).is_err());
+        assert!(validate_x11_socket_dir_meta(path, true, false, 0, 0o755).is_err());
+        assert!(validate_x11_socket_dir_meta(path, true, false, 0, 0o777).is_err());
+        assert!(validate_x11_socket_dir_meta(path, false, true, 0, 0o1777).is_err());
+        assert!(validate_x11_socket_dir_meta(path, false, false, 0, 0o1777).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parses_xquartz_processes_and_display_numbers() {
+        let output = concat!(
+            "    1 launchd    /sbin/launchd\n",
+            "  123 Xquartz    /opt/X11/bin/Xquartz :10 -auth /tmp/a -nolisten tcp -noreset\n",
+            "  456 X11.bin    /Applications/Utilities/XQuartz.app/Contents/MacOS/X11.bin :0 -auth /Users/me/.Xauthority\n",
+            "  789 grep       grep xquartz\n",
+        );
+        let procs: Vec<XQuartzProc> = parse_ps_processes(output)
+            .into_iter()
+            .filter(|proc| is_xquartz_process_name(&proc.name))
+            .collect();
+        assert_eq!(procs.len(), 2);
+        assert_eq!(procs[0].pid, 123);
+        assert_eq!(xquartz_display_from_args(&procs[0].args), Some(10));
+        assert_eq!(procs[1].pid, 456);
+        assert_eq!(xquartz_display_from_args(&procs[1].args), Some(0));
+        assert_eq!(
+            xquartz_display_from_args("/opt/X11/bin/Xquartz --listenonly"),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parses_xquartz_lock_pid_and_auth_display_names() {
+        assert_eq!(parse_x_display_lock_pid("       123\n"), Some(123));
+        assert_eq!(parse_x_display_lock_pid("0\n"), None);
+        assert_eq!(parse_x_display_lock_pid("not-a-pid"), None);
+        assert_eq!(
+            display_from_xauthority_name(Path::new(
+                "/Users/me/Library/Application Support/AcShell/x11/Xauthority-42"
+            )),
+            Some(42)
+        );
+        assert_eq!(
+            display_from_xauthority_name(Path::new("/tmp/Xauthority")),
+            None
+        );
+        assert_eq!(
+            display_from_xauthority_name(Path::new("/tmp/Xauthority-x")),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn classifies_healthy_stale_and_external_xquartz_processes() {
+        let auth_dir = Path::new("/Users/me/Library/Application Support/AcShell/x11");
+        let lock_owners = vec![(0u32, 456u32), (12u32, 777u32)];
+
+        // X11.bin 只带 --listenonly，显示号只能从锁文件 PID 反查；套接字可用即健康。
+        let no_display_arg = XQuartzProc {
+            pid: 456,
+            name: "X11.bin".into(),
+            args: "/Applications/Utilities/XQuartz.app/Contents/MacOS/X11.bin --listenonly".into(),
+        };
+        assert_eq!(
+            classify_xquartz_proc(
+                &no_display_arg,
+                &lock_owners,
+                &[0],
+                auth_dir,
+                &HashSet::new()
+            ),
+            (Some(0), XQuartzProcClass::Healthy)
+        );
+
+        // 无显示号参数、也未匹配锁文件，但只要存在可用显示就不应被判为残留。
+        let unknown = XQuartzProc {
+            pid: 999,
+            name: "X11.bin".into(),
+            args: "/Applications/Utilities/XQuartz.app/Contents/MacOS/X11.bin --listenonly".into(),
+        };
+        assert_eq!(
+            classify_xquartz_proc(&unknown, &lock_owners, &[0], auth_dir, &HashSet::new()),
+            (None, XQuartzProcClass::Healthy)
+        );
+
+        // 认证路径位于 AcShell 数据目录且显示已不可用：可安全清理。
+        let managed = XQuartzProc {
+            pid: 321,
+            name: "Xquartz".into(),
+            args: "/opt/X11/bin/Xquartz :10 -auth /Users/me/Library/Application Support/AcShell/x11/Xauthority-10".into(),
+        };
+        assert_eq!(
+            classify_xquartz_proc(&managed, &lock_owners, &[0], auth_dir, &HashSet::new()),
+            (Some(10), XQuartzProcClass::StaleManaged)
+        );
+
+        // stub 已消失，仅剩锁文件对应的 X11.bin；该显示号有 AcShell 临时认证文件，按受管残留清理。
+        let orphan = XQuartzProc {
+            pid: 777,
+            name: "X11.bin".into(),
+            args: "/Applications/Utilities/XQuartz.app/Contents/MacOS/X11.bin --listenonly".into(),
+        };
+        let auth_displays = HashSet::from([12u32]);
+        assert_eq!(
+            classify_xquartz_proc(&orphan, &lock_owners, &[], auth_dir, &auth_displays),
+            (Some(12), XQuartzProcClass::StaleManaged)
+        );
+
+        // 外部 XQuartz 且显示未就绪：不主动结束。
+        let external = XQuartzProc {
+            pid: 654,
+            name: "Xquartz".into(),
+            args: "/opt/X11/bin/Xquartz :20 -auth /tmp/Xauthority-external".into(),
+        };
+        assert_eq!(
+            classify_xquartz_proc(&external, &lock_owners, &[], auth_dir, &auth_displays),
+            (Some(20), XQuartzProcClass::ExternalNotReady)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cleans_stale_display_lock_and_socket_only_when_unused() {
+        use std::os::unix::fs::FileTypeExt;
+        // Unix 套接字路径受 SUN_LEN 限制，测试使用 /tmp 下的短目录。
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let root = PathBuf::from(format!("/tmp/acshell-x11-clean-{}", &suffix[..8]));
+        fs::create_dir_all(&root).unwrap();
+
+        let setup = |name: &str, pid: &str| {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let lock = dir.join(".X10-lock");
+            let socket = dir.join("X10");
+            fs::write(&lock, format!("{pid:>10}\n")).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            drop(listener);
+            assert!(fs::symlink_metadata(&socket).unwrap().file_type().is_socket());
+            (lock, socket)
+        };
+
+        // 套接字不可连接、锁 PID 已不属于存活进程：清理两个残留文件。
+        let (lock, socket) = setup("stale", "123");
+        cleanup_x_display_paths(&lock, &socket, false, &HashSet::new());
+        assert!(!lock.exists());
+        assert!(!socket.exists());
+
+        // 锁 PID 仍对应存活进程：保留锁与套接字。
+        let (lock, socket) = setup("live", "456");
+        cleanup_x_display_paths(&lock, &socket, false, &HashSet::from([456u32]));
+        assert!(lock.exists());
+        assert!(socket.exists());
+
+        // 套接字仍可连接：无论锁内容如何都不清理。
+        let (lock, socket) = setup("ready", "789");
+        cleanup_x_display_paths(&lock, &socket, true, &HashSet::new());
+        assert!(lock.exists());
+        assert!(socket.exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn documents_yserver_tcp_listener_and_localhost_connection() {
+        let options = options_for_kind("yserver").join("、");
+        assert!(options.contains("TCP 监听"));
+        assert!(!options.contains("回环"));
+        let hint = platform_hint("yserver");
+        assert!(hint.contains("127.0.0.1"));
+        assert!(hint.contains("专用网络"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quotes_xquartz_installer_paths_for_shell_and_applescript() {
+        assert_eq!(
+            shell_single_quote("/Applications/Ac Shell.app/x'1.pkg"),
+            "'/Applications/Ac Shell.app/x'\\''1.pkg'"
+        );
+        assert_eq!(
+            applescript_escape("do shell script \"a\\b\""),
+            "do shell script \\\"a\\\\b\\\""
+        );
     }
 }

@@ -131,6 +131,7 @@ pub fn run() {
             x11::x11_status,
             x11::x11_start,
             x11::x11_stop,
+            x11::x11_install_xquartz,
             x11::x11_test,
         ])
         .build(tauri::generate_context!())

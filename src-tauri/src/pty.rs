@@ -1,12 +1,13 @@
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Result;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use tauri::{AppHandle, Emitter};
 
-use crate::model::{DataPayload, ExitPayload};
-use crate::state::b64;
+use crate::model::ExitPayload;
+use crate::ssh::{emit_term_data, OUTPUT_BATCH_MAX, OUTPUT_BATCH_WINDOW};
 
 pub struct LocalPty {
     pub master: Box<dyn MasterPty + Send>,
@@ -81,6 +82,22 @@ pub fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     preamble: Option<crate::motd::MotdDisplay>,
 ) {
+    // 有界队列避免大量输出时内存无限增长，同时让 PTY 读取端在积压时自然降速
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
     std::thread::spawn(move || {
         if let Some(display) = preamble {
             let total = display.frames.len();
@@ -88,33 +105,49 @@ pub fn spawn_reader(
                 if frame.is_empty() {
                     continue;
                 }
-                let _ = app.emit(
-                    "term://data",
-                    DataPayload {
-                        term_id: term_id.clone(),
-                        data: b64(frame.as_bytes()),
-                    },
-                );
+                emit_term_data(&app, &term_id, frame.as_bytes());
                 if index + 1 < total && display.frame_delay_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(display.frame_delay_ms));
                 }
             }
         }
-        let mut buf = [0u8; 16384];
+        let mut pending: Vec<u8> = Vec::new();
+        let mut last_emit = Instant::now() - OUTPUT_BATCH_WINDOW;
         loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let _ = app.emit(
-                        "term://data",
-                        DataPayload {
-                            term_id: term_id.clone(),
-                            data: b64(&buf[..n]),
-                        },
-                    );
-                }
+            let chunk = match rx.recv() {
+                Ok(c) => c,
                 Err(_) => break,
+            };
+            if last_emit.elapsed() >= OUTPUT_BATCH_WINDOW {
+                emit_term_data(&app, &term_id, &chunk);
+                last_emit = Instant::now();
+                continue;
             }
+            pending.extend_from_slice(&chunk);
+            let deadline = last_emit + OUTPUT_BATCH_WINDOW;
+            loop {
+                if pending.len() >= OUTPUT_BATCH_MAX {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match rx.recv_timeout(deadline - now) {
+                    Ok(c) => pending.extend_from_slice(&c),
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        emit_term_data(&app, &term_id, &pending);
+                        return;
+                    }
+                }
+            }
+            emit_term_data(&app, &term_id, &pending);
+            pending.clear();
+            last_emit = Instant::now();
+        }
+        if !pending.is_empty() {
+            emit_term_data(&app, &term_id, &pending);
         }
     });
 }

@@ -69,7 +69,7 @@ async fn agent_auth_completes() {
     assert!(added.success(), "ssh-add 失败");
 
     let table: RemoteTable = Arc::new(Mutex::new(Vec::new()));
-    let result = ssh::connect(&session, None, None, None, None, table).await;
+    let result = ssh::connect(&session, None, None, None, None, table, None).await;
 
     // 无论成败都收掉 agent
     if !pid.is_empty() {

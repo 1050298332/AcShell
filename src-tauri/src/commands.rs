@@ -491,6 +491,9 @@ pub async fn terminal_open(
     }
 
     // 目标主机：先做主机指纹校验（TOFU）
+    let sftp_session_cfg = session.clone();
+    let sftp_password = password.clone();
+    let sftp_passphrase = passphrase.clone();
     let remote_table: RemoteTable = Arc::new(Mutex::new(Vec::new()));
     let key_id = session.host_key_id();
     let expected = state.known_hosts.lock().unwrap().get(&key_id).cloned();
@@ -524,10 +527,40 @@ pub async fn terminal_open(
         let _ = state.save_known_hosts();
     }
 
+    // 为 SFTP 单独建立一条 SSH/TCP 连接：终端交互与上传大流量彻底分离，
+    // 避免弱网上传时按键 / 回显被 SFTP 数据阻塞在同一个连接缓冲区里。
+    // 建立失败或服务器限制多连接时自动回退到主连接共享。
+    let sftp_expected = Some(fingerprint.clone());
+    let sftp_jump = jump_handle.clone();
+    let (sftp_tx, sftp_rx) = tokio::sync::oneshot::channel();
+    let sftp_task = tokio::spawn(async move {
+        let connect_fut = async {
+            let (h, _) = ssh::connect(
+                &sftp_session_cfg,
+                sftp_password,
+                sftp_passphrase,
+                sftp_expected,
+                sftp_jump.as_ref(),
+                Arc::new(Mutex::new(Vec::new())),
+                None,
+            )
+            .await
+            .ok()?;
+            let sess = ssh::open_sftp(&h).await?;
+            Some((Arc::new(h), Arc::new(sess)))
+        };
+        let result = match tokio::time::timeout(Duration::from_secs(10), connect_fut).await {
+            Ok(v) => v,
+            Err(_) => None,
+        };
+        let _ = sftp_tx.send(result);
+    });
+
     let opened = ssh::open_shell(&handle, cols, rows, x11_session.as_ref()).await;
     let (channel, x11_warning) = match opened {
         Ok(v) => v,
         Err(e) => {
+            sftp_task.abort();
             if session.x11 {
                 x11::release_for_session(&state.x11, &app, &term_id).await;
             }
@@ -553,6 +586,8 @@ pub async fn terminal_open(
         handle: Arc::new(handle),
         _jump: jump_handle,
         sftp: tokio::sync::Mutex::new(sftp_session),
+        _sftp_conn: Mutex::new(None),
+        sftp_init: tokio::sync::Mutex::new(Some(sftp_rx)),
         forwards: Mutex::new(std::collections::HashMap::new()),
         remote_table,
     });
@@ -613,6 +648,22 @@ pub async fn terminal_open(
         shell: None,
         warnings,
     })
+}
+
+/// 获取当前 SFTP 会话；若独立连接仍在建立，首次传输前等待其完成（最多约 10 秒），
+/// 失败则继续使用主连接上的 SFTP 会话。
+async fn sftp_for_transfer(ssh: &SshHandle) -> Option<Arc<russh_sftp::client::SftpSession>> {
+    let mut init = ssh.sftp_init.lock().await;
+    if let Some(rx) = init.take() {
+        if let Ok(Ok(Some((handle, sess)))) =
+            tokio::time::timeout(Duration::from_secs(10), rx).await
+        {
+            *ssh._sftp_conn.lock().unwrap() = Some(handle);
+            *ssh.sftp.lock().await = Some(sess.clone());
+        }
+    }
+    drop(init);
+    ssh.sftp.lock().await.clone()
 }
 
 #[tauri::command]
@@ -1316,7 +1367,7 @@ pub async fn sftp_download(
             .ssh
             .clone()
             .ok_or_else(|| "当前终端不是 SSH 会话".to_string())?;
-        let session = ssh.sftp.lock().await.clone();
+        let session = sftp_for_transfer(&ssh).await;
         let s = session
             .as_ref()
             .ok_or_else(|| "服务器未启用 SFTP 子系统".to_string())?;
@@ -1385,7 +1436,7 @@ pub async fn sftp_upload(
             .ssh
             .clone()
             .ok_or_else(|| "当前终端不是 SSH 会话".to_string())?;
-        let session = ssh.sftp.lock().await.clone();
+        let session = sftp_for_transfer(&ssh).await;
         let s = session
             .as_ref()
             .ok_or_else(|| "服务器未启用 SFTP 子系统".to_string())?;

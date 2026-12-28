@@ -47,9 +47,10 @@ async fn connect(
     t: &TestTarget,
 ) -> (ssh::ClientHandle, RemoteTable) {
     let table: RemoteTable = Arc::new(Mutex::new(Vec::new()));
-    let (handle, fingerprint) = ssh::connect(&t.session, None, None, None, None, table.clone())
-        .await
-        .expect("SSH 连接失败");
+    let (handle, fingerprint) =
+        ssh::connect(&t.session, None, None, None, None, table.clone(), None)
+            .await
+            .expect("SSH 连接失败");
     assert!(fingerprint.starts_with("SHA256:"), "指纹格式异常: {fingerprint}");
     (Arc::new(handle), table)
 }
@@ -72,7 +73,7 @@ async fn ssh_connect_shell_and_sftp() {
     };
     let (handle, _table) = connect(&t).await;
 
-    let _channel = ssh::open_shell(&handle, 80, 24, false)
+    let _channel = ssh::open_shell(&handle, 80, 24, None)
         .await
         .expect("打开 shell 失败");
 

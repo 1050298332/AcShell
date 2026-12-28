@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
@@ -117,6 +117,8 @@ pub async fn connect(
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
+        // 关闭 Nagle：交互式按键 / 回显都是小包，合并延迟在弱网或高 RTT 下非常明显
+        nodelay: true,
         ..Default::default()
     });
     let handler = SshClient {
@@ -334,7 +336,13 @@ pub async fn open_shell(
 pub async fn open_sftp(handle: &Handle<SshClient>) -> Option<russh_sftp::client::SftpSession> {
     let channel = handle.channel_open_session().await.ok()?;
     channel.request_subsystem(true, "sftp").await.ok()?;
-    russh_sftp::client::SftpSession::new(channel.into_stream())
+    // 限制单句柄未确认写入的流水线深度：默认 16×32KB 在弱网下会在共享连接里堆积过多数据，
+    // 增大取消响应延迟，也会拖慢同一连接上的交互流量。
+    let config = russh_sftp::client::Config {
+        max_concurrent_writes: 4,
+        ..Default::default()
+    };
+    russh_sftp::client::SftpSession::new_with_config(channel.into_stream(), config)
         .await
         .ok()
 }
@@ -369,6 +377,24 @@ pub async fn exec(handle: &Handle<SshClient>, command: &str) -> Result<ExecOutpu
     })
 }
 
+/// 终端输出合并窗口：单块输出立即发送（不增加按键回显延迟），
+/// 短时间内的连续小块合并成一次事件，减少 Windows WebView2 主线程脚本执行次数。
+pub const OUTPUT_BATCH_WINDOW: Duration = Duration::from_millis(4);
+pub const OUTPUT_BATCH_MAX: usize = 32 * 1024;
+
+pub fn emit_term_data(app: &AppHandle, term_id: &str, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let _ = app.emit(
+        "term://data",
+        DataPayload {
+            term_id: term_id.to_string(),
+            data: b64(bytes),
+        },
+    );
+}
+
 /// 读取 SSH 通道输出并转发到前端。若提供启动前言（MOTD），先推送前言再读取 shell 输出。
 pub fn spawn_reader(
     app: AppHandle,
@@ -383,43 +409,61 @@ pub fn spawn_reader(
                 if frame.is_empty() {
                     continue;
                 }
-                let _ = app.emit(
-                    "term://data",
-                    DataPayload {
-                        term_id: term_id.clone(),
-                        data: b64(frame.as_bytes()),
-                    },
-                );
+                emit_term_data(&app, &term_id, frame.as_bytes());
                 if index + 1 < total && display.frame_delay_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(display.frame_delay_ms)).await;
                 }
             }
         }
         let mut exit_code: Option<i32> = None;
+        let mut pending: Vec<u8> = Vec::new();
+        let mut last_emit = Instant::now() - OUTPUT_BATCH_WINDOW;
         loop {
-            match read.wait().await {
-                Some(ChannelMsg::Data { data }) => {
-                    let _ = app.emit(
-                        "term://data",
-                        DataPayload {
-                            term_id: term_id.clone(),
-                            data: b64(&data),
-                        },
-                    );
+            let next = if pending.is_empty() {
+                read.wait().await
+            } else {
+                let deadline = last_emit + OUTPUT_BATCH_WINDOW;
+                let now = Instant::now();
+                if now >= deadline {
+                    emit_term_data(&app, &term_id, &pending);
+                    pending.clear();
+                    last_emit = Instant::now();
+                    continue;
                 }
-                Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    let _ = app.emit(
-                        "term://data",
-                        DataPayload {
-                            term_id: term_id.clone(),
-                            data: b64(&data),
-                        },
-                    );
+                match tokio::time::timeout(deadline - now, read.wait()).await {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        emit_term_data(&app, &term_id, &pending);
+                        pending.clear();
+                        last_emit = Instant::now();
+                        continue;
+                    }
+                }
+            };
+            match next {
+                Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    if pending.is_empty() && last_emit.elapsed() >= OUTPUT_BATCH_WINDOW {
+                        emit_term_data(&app, &term_id, &data);
+                        last_emit = Instant::now();
+                    } else {
+                        pending.extend_from_slice(&data);
+                        if pending.len() >= OUTPUT_BATCH_MAX {
+                            emit_term_data(&app, &term_id, &pending);
+                            pending.clear();
+                            last_emit = Instant::now();
+                        }
+                    }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status }) => {
                     exit_code = Some(exit_status as i32);
                 }
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                    if !pending.is_empty() {
+                        emit_term_data(&app, &term_id, &pending);
+                        pending.clear();
+                    }
+                    break;
+                }
                 _ => {}
             }
         }

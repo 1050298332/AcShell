@@ -273,6 +273,7 @@ export function TerminalPane({
     tryFit();
 
     const applyHint = (next: HintState | null) => {
+      if (!hintRef.current && !next) return;
       hintRef.current = next;
       setHint(next);
     };
@@ -289,6 +290,9 @@ export function TerminalPane({
     stampLayer.className = "term-stamps";
     host.appendChild(stampLayer);
     const stampPool: HTMLDivElement[] = [];
+    let screenEl = host.querySelector(".xterm-screen") as HTMLElement | null;
+    const getScreenEl = () =>
+      (screenEl ??= host.querySelector(".xterm-screen") as HTMLElement | null);
 
     // 自绘竖线光标：不依赖 xterm 在空单元格上宽度为 0 的光标节点，行尾也能稳定显示并闪烁
     const caretEl = document.createElement("div");
@@ -298,8 +302,7 @@ export function TerminalPane({
     // 记录最近一次可用的单元格尺寸，供空格 / 空单元格光标节点包围盒异常时回退计算
     let caretCellW = 0;
     let caretCellH = 0;
-    const drawCaret = () => {
-      const hr = host.getBoundingClientRect();
+    const drawCaret = (hr: DOMRect, sr: DOMRect | null) => {
       if (hr.width <= 0 || hr.height <= 0) {
         caretEl.style.display = "none";
         return;
@@ -325,8 +328,6 @@ export function TerminalPane({
       }
       // 空格 / 行尾空单元格上 xterm 的光标节点可能高度为 0，改用屏幕矩形与
       // 缓冲区光标行列计算位置，保证输入空格时竖线光标仍然可见。
-      const screen = host.querySelector(".xterm-screen") as HTMLElement | null;
-      const sr = screen?.getBoundingClientRect();
       if (!sr || sr.width <= 0 || sr.height <= 0) {
         caretEl.style.display = "none";
         return;
@@ -385,7 +386,9 @@ export function TerminalPane({
     };
 
     let drawScheduled = false;
-    const drawStamps = () => {
+    let stampsDirty = true;
+    let caretDirty = true;
+    const drawStamps = (hr: DOMRect, sr: DOMRect | null) => {
       if (!stampsOn) {
         for (const d of stampPool) d.style.display = "none";
         return;
@@ -395,10 +398,10 @@ export function TerminalPane({
         for (const d of stampPool) d.style.display = "none";
         return;
       }
-      const screen = host.querySelector(".xterm-screen") as HTMLElement | null;
-      if (!screen) return;
-      const hr = host.getBoundingClientRect();
-      const sr = screen.getBoundingClientRect();
+      if (!sr) {
+        for (const d of stampPool) d.style.display = "none";
+        return;
+      }
       const rowH = sr.height / Math.max(1, term.rows);
       const top0 = sr.top - hr.top;
       const fontPx = Math.max(9, Math.min(11, (term.options.fontSize ?? 13) - 2));
@@ -443,13 +446,23 @@ export function TerminalPane({
       for (let i = used; i < stampPool.length; i++) stampPool[i].style.display = "none";
     };
 
-    const scheduleDraw = () => {
+    const scheduleDraw = (stamps = true, caret = true) => {
+      if (stamps) stampsDirty = true;
+      if (caret) caretDirty = true;
       if (drawScheduled) return;
       drawScheduled = true;
       requestAnimationFrame(() => {
         drawScheduled = false;
-        drawStamps();
-        drawCaret();
+        const doStamps = stampsDirty;
+        const doCaret = caretDirty;
+        stampsDirty = false;
+        caretDirty = false;
+        if (!doStamps && !doCaret) return;
+        const hr = host.getBoundingClientRect();
+        const s = getScreenEl();
+        const sr = s ? s.getBoundingClientRect() : null;
+        if (doStamps) drawStamps(hr, sr);
+        if (doCaret) drawCaret(hr, sr);
       });
     };
 
@@ -496,12 +509,21 @@ export function TerminalPane({
     window.addEventListener(TERM_STAMP_EVENT, onStampPref);
 
     anchorStampSentinel(term.buffer.active.baseY + term.buffer.active.cursorY, 0);
+    let lastCaretRow = -1;
     const stampSubs = [
       term.onLineFeed(onLineFeed),
       term.onWriteParsed(onWriteParsed),
       term.onRender(() => scheduleDraw()),
       term.onScroll(() => scheduleDraw()),
-      term.onCursorMove(() => scheduleDraw()),
+      term.onCursorMove(() => {
+        const row = term.buffer.active.cursorY;
+        if (row !== lastCaretRow) {
+          lastCaretRow = row;
+          scheduleDraw(true, true);
+        } else {
+          scheduleDraw(false, true);
+        }
+      }),
     ];
 
     // 字号变化（本面板或其它面板触发）时同步重排
@@ -619,7 +641,7 @@ export function TerminalPane({
         .catch(() => {});
     };
 
-    const refreshHint = () => {
+    const refreshHintNow = () => {
       // lineRef 未同步时（Tab 补全 / 历史命令 / 光标编辑）不再显示提示或做内置补全，
       // 避免基于不完整的行内容给出错误提示或误替换真实命令行。
       if (lineUnsynced) {
@@ -633,12 +655,11 @@ export function TerminalPane({
         return;
       }
       const rootRect = host.getBoundingClientRect();
-      const screen = host.querySelector(".xterm-screen") as HTMLElement | null;
       let left = 12;
       let top = 42;
       let above = false;
-      if (screen) {
-        const sr = screen.getBoundingClientRect();
+      const sr = getScreenEl()?.getBoundingClientRect();
+      if (sr) {
         const cw = sr.width / Math.max(1, term.cols);
         const ch = sr.height / Math.max(1, term.rows);
         const cx = Math.max(0, Math.min(term.buffer.active.cursorX, term.cols - 1));
@@ -654,6 +675,16 @@ export function TerminalPane({
       }
       left = Math.max(8, Math.min(left, Math.max(8, rootRect.width - 340)));
       applyHint({ ...found, selected: 0, left, top, above });
+    };
+
+    // 提示计算与定位涉及 DOM 测量，合并到下一帧执行，避免每个按键同步强制布局阻塞输入发送
+    let hintRaf = 0;
+    const refreshHint = () => {
+      if (hintRaf) return;
+      hintRaf = requestAnimationFrame(() => {
+        hintRaf = 0;
+        refreshHintNow();
+      });
     };
 
     const trackLine = (data: string) => {
@@ -995,8 +1026,8 @@ export function TerminalPane({
           setRiskPrompt(null);
           if (pending != null) {
             if (/[\r\n]/.test(pending)) markInputExecuted();
-            trackLine(pending);
             writeClient(pending);
+            trackLine(pending);
           }
           try {
             term.focus();
@@ -1094,22 +1125,25 @@ export function TerminalPane({
             return;
           }
           if (/[\r\n]/.test(held)) markInputExecuted();
-          trackLine(held);
           writeClient(held);
+          trackLine(held);
           const queued = deferredQueue.splice(0);
           for (const item of queued) submitInput(item);
         });
         return;
       }
-      const risk = detectRisk(data);
+      // 普通输入字符不会立即执行命令，只有回车 / 粘贴换行才需要做风险分析；
+      // 先通过检测后立刻发送按键，避免提示计算与布局测量拖慢输入回显。
+      const hasNewline = /[\r\n]/.test(data);
+      const risk = hasNewline ? detectRisk(data) : null;
       if (risk) {
         deferredQueue.length = 0;
         showRiskPrompt(risk, data);
         return;
       }
-      if (/[\r\n]/.test(data)) markInputExecuted();
-      trackLine(data);
+      if (hasNewline) markInputExecuted();
       writeClient(data);
+      trackLine(data);
     };
 
     const dispData = term.onData((data) => {
@@ -1255,6 +1289,7 @@ export function TerminalPane({
     return () => {
       disposed = true;
       window.clearTimeout(settleTimer);
+      cancelAnimationFrame(hintRaf);
       window.removeEventListener("acshell:terminal-insert", onInsert);
       window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusRequest);
       window.removeEventListener("focus", onWindowFocus);

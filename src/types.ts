@@ -109,6 +109,8 @@ export interface X11Status {
   pid?: number | null;
   canStart: boolean;
   canStop: boolean;
+  /** macOS 缺少 XQuartz 且随包附带官方安装包时可一键安装 */
+  canInstall: boolean;
   mode: string;
   options: string[];
   autoStop: boolean;

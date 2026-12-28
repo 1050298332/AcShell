@@ -83,6 +83,144 @@ function formatTransferTime(ts?: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
 }
 
+function TransferActiveBadge({ termId }: { termId: string }) {
+  const transfers = useTransfers(termId);
+  const activeCount = transfers.filter(
+    (t) => t.status === "queued" || t.status === "running",
+  ).length;
+  return activeCount > 0 ? <span className="queue-dot">{activeCount}</span> : null;
+}
+
+function TransferQueue({ termId }: { termId: string }) {
+  const transfers = useTransfers(termId);
+  const newestTransferId = transfers.length ? transfers[transfers.length - 1].id : "";
+  const transferBodyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = transferBodyRef.current;
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [transfers.length, newestTransferId]);
+
+  return (
+    <div className="transfer-list">
+      <div className="transfer-list-head">
+        <span>
+          传输队列 · {transfers.length}{" "}
+          <span
+            className="transfer-cap"
+            title={`同时传输 ${MAX_CONCURRENT} 个任务，每个文件 ${FILE_STREAMS} 路分块并发；取消或中断后再次传输会自动从断点续传`}
+          >
+            并发 {MAX_CONCURRENT} · 断点续传
+          </span>
+        </span>
+        <button
+          className="link-btn"
+          onClick={() => clearFinishedTransfers(termId)}
+          disabled={!transfers.some((t) => t.status !== "running" && t.status !== "queued")}
+        >
+          清除已完成
+        </button>
+      </div>
+      <div className="transfer-list-body" ref={transferBodyRef}>
+        {transfers.length === 0 && (
+          <div className="transfer-empty">暂无传输任务</div>
+        )}
+        {transfers.map((t) => {
+          const pct =
+            t.total > 0
+              ? Math.min(100, Math.round((t.bytes / t.total) * 100))
+              : t.status === "done"
+                ? 100
+                : 0;
+          const elapsed = t.startedAt
+            ? ((t.finishedAt ?? Date.now()) - t.startedAt) / 1000
+            : 0;
+          const speed =
+            t.status === "running" && elapsed > 0.2 ? t.bytes / elapsed : 0;
+          return (
+            <div key={t.id} className={`transfer-item ${t.status}`}>
+              <div className="transfer-line">
+                <span
+                  className={`transfer-dir ${t.kind}`}
+                  title={t.kind === "upload" ? "上传（本机 → 服务器）" : "下载（服务器 → 本机）"}
+                >
+                  {t.kind === "upload" ? "↑ 上传" : "↓ 下载"}
+                </span>
+                <span className="transfer-name" title={`${t.source} → ${t.target}`}>
+                  {t.name}
+                </span>
+                <span className="transfer-state">
+                  {t.status === "queued" && "排队中"}
+                  {t.status === "running" &&
+                    (t.cancelRequested
+                      ? "取消中…"
+                      : speed > 0
+                        ? `${formatSize(speed)}/s`
+                        : "传输中…")}
+                  {t.status === "done" && "完成"}
+                  {t.status === "error" && "失败"}
+                  {t.status === "cancelled" && "已取消"}
+                </span>
+                {(t.status === "running" || t.status === "queued") && (
+                  <button className="transfer-btn" onClick={() => cancelTransfer(t.id)}>
+                    取消
+                  </button>
+                )}
+                {(t.status === "error" || t.status === "cancelled") && (
+                  <button
+                    className="transfer-btn"
+                    onClick={() => retryTransfer(t.id)}
+                    title="优先从上次中断的位置继续；若断点不存在则重新开始"
+                  >
+                    继续
+                  </button>
+                )}
+                {t.status !== "running" && t.status !== "queued" && (
+                  <button className="transfer-btn" onClick={() => removeTransfer(t.id)}>
+                    移除
+                  </button>
+                )}
+              </div>
+              <div className={`transfer-bar ${t.status}`}>
+                <span style={{ width: `${pct}%` }} />
+              </div>
+              <div className="transfer-meta">
+                <span>
+                  {t.total > 0
+                    ? `${formatSize(t.bytes)} / ${formatSize(t.total)}`
+                    : formatSize(t.bytes)}
+                </span>
+                <span className="transfer-time">
+                  {t.kind === "upload" ? "上传" : "下载"}
+                  {t.status === "queued" && t.createdAt
+                    ? ` · 加入 ${formatTransferTime(t.createdAt)}`
+                    : ""}
+                  {t.startedAt ? ` · 开始 ${formatTransferTime(t.startedAt)}` : ""}
+                  {t.finishedAt
+                    ? ` · ${t.status === "done" ? "完成" : "结束"} ${formatTransferTime(t.finishedAt)}`
+                    : ""}
+                </span>
+                {t.status === "error" && t.message && (
+                  <span className="transfer-err" title={t.message}>
+                    {t.message}
+                  </span>
+                )}
+                {t.status === "running" && t.total > 0 && speed > 0 && t.bytes < t.total && (
+                  <span>剩余 {formatEta((t.total - t.bytes) / speed)}</span>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function SftpPanel({
   termId,
   active,
@@ -117,22 +255,6 @@ export function SftpPanel({
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [queueOpen, setQueueOpen] = useState(false);
-  const transferBodyRef = useRef<HTMLDivElement>(null);
-  const transfers = useTransfers(termId);
-  const newestTransferId = transfers.length ? transfers[transfers.length - 1].id : "";
-  const activeCount = transfers.filter(
-    (t) => t.status === "queued" || t.status === "running",
-  ).length;
-
-  useEffect(() => {
-    if (!queueOpen) return;
-    const el = transferBodyRef.current;
-    if (!el) return;
-    const raf = requestAnimationFrame(() => {
-      el.scrollTop = el.scrollHeight;
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [queueOpen, transfers.length, newestTransferId]);
   const [ask, setAsk] = useState<{
     kind: "mkdir" | "rename" | "file";
     entry?: FileEntry;
@@ -545,7 +667,7 @@ export function SftpPanel({
             onClick={() => setQueueOpen((v) => !v)}
           >
             <IconDownload size={13} />
-            {activeCount > 0 && <span className="queue-dot">{activeCount}</span>}
+            <TransferActiveBadge termId={termId} />
           </button>
           <button
             className="icon-btn"
@@ -913,120 +1035,7 @@ export function SftpPanel({
           })}
       </div>
 
-      {queueOpen && (
-        <div className="transfer-list">
-          <div className="transfer-list-head">
-            <span>
-              传输队列 · {transfers.length}{" "}
-              <span
-                className="transfer-cap"
-                title={`同时传输 ${MAX_CONCURRENT} 个任务，每个文件 ${FILE_STREAMS} 路分块并发；取消或中断后再次传输会自动从断点续传`}
-              >
-                并发 {MAX_CONCURRENT} · 断点续传
-              </span>
-            </span>
-            <button
-              className="link-btn"
-              onClick={() => clearFinishedTransfers(termId)}
-              disabled={!transfers.some((t) => t.status !== "running" && t.status !== "queued")}
-            >
-              清除已完成
-            </button>
-          </div>
-          <div className="transfer-list-body" ref={transferBodyRef}>
-            {transfers.length === 0 && (
-              <div className="transfer-empty">暂无传输任务</div>
-            )}
-            {transfers.map((t) => {
-            const pct =
-              t.total > 0
-                ? Math.min(100, Math.round((t.bytes / t.total) * 100))
-                : t.status === "done"
-                  ? 100
-                  : 0;
-            const elapsed = t.startedAt
-              ? ((t.finishedAt ?? Date.now()) - t.startedAt) / 1000
-              : 0;
-            const speed =
-              t.status === "running" && elapsed > 0.2 ? t.bytes / elapsed : 0;
-            return (
-              <div key={t.id} className={`transfer-item ${t.status}`}>
-                <div className="transfer-line">
-                  <span
-                    className={`transfer-dir ${t.kind}`}
-                    title={t.kind === "upload" ? "上传（本机 → 服务器）" : "下载（服务器 → 本机）"}
-                  >
-                    {t.kind === "upload" ? "↑ 上传" : "↓ 下载"}
-                  </span>
-                  <span className="transfer-name" title={`${t.source} → ${t.target}`}>
-                    {t.name}
-                  </span>
-                  <span className="transfer-state">
-                    {t.status === "queued" && "排队中"}
-                    {t.status === "running" &&
-                      (t.cancelRequested
-                        ? "取消中…"
-                        : speed > 0
-                          ? `${formatSize(speed)}/s`
-                          : "传输中…")}
-                    {t.status === "done" && "完成"}
-                    {t.status === "error" && "失败"}
-                    {t.status === "cancelled" && "已取消"}
-                  </span>
-                  {(t.status === "running" || t.status === "queued") && (
-                    <button className="transfer-btn" onClick={() => cancelTransfer(t.id)}>
-                      取消
-                    </button>
-                  )}
-                  {(t.status === "error" || t.status === "cancelled") && (
-                    <button
-                      className="transfer-btn"
-                      onClick={() => retryTransfer(t.id)}
-                      title="优先从上次中断的位置继续；若断点不存在则重新开始"
-                    >
-                      继续
-                    </button>
-                  )}
-                  {t.status !== "running" && t.status !== "queued" && (
-                    <button className="transfer-btn" onClick={() => removeTransfer(t.id)}>
-                      移除
-                    </button>
-                  )}
-                </div>
-                <div className={`transfer-bar ${t.status}`}>
-                  <span style={{ width: `${pct}%` }} />
-                </div>
-                <div className="transfer-meta">
-                  <span>
-                    {t.total > 0
-                      ? `${formatSize(t.bytes)} / ${formatSize(t.total)}`
-                      : formatSize(t.bytes)}
-                  </span>
-                  <span className="transfer-time">
-                    {t.kind === "upload" ? "上传" : "下载"}
-                    {t.status === "queued" && t.createdAt
-                      ? ` · 加入 ${formatTransferTime(t.createdAt)}`
-                      : ""}
-                    {t.startedAt ? ` · 开始 ${formatTransferTime(t.startedAt)}` : ""}
-                    {t.finishedAt
-                      ? ` · ${t.status === "done" ? "完成" : "结束"} ${formatTransferTime(t.finishedAt)}`
-                      : ""}
-                  </span>
-                  {t.status === "error" && t.message && (
-                    <span className="transfer-err" title={t.message}>
-                      {t.message}
-                    </span>
-                  )}
-                  {t.status === "running" && t.total > 0 && speed > 0 && t.bytes < t.total && (
-                    <span>剩余 {formatEta((t.total - t.bytes) / speed)}</span>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-          </div>
-        </div>
-      )}
+      {queueOpen && <TransferQueue termId={termId} />}
 
       <div className="sftp-foot">
         <span className="sftp-foot-path" title={path}>

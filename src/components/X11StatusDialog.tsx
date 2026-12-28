@@ -1,5 +1,11 @@
 import { Modal } from "./Modal";
-import { IconAlertTriangle, IconMonitor, IconPower, IconRefresh } from "./Icons";
+import {
+  IconAlertTriangle,
+  IconDownload,
+  IconMonitor,
+  IconPower,
+  IconRefresh,
+} from "./Icons";
 import type { X11Status } from "../types";
 
 const PLATFORM_LABELS: Record<string, string> = {
@@ -45,14 +51,16 @@ export function X11StatusDialog({
   onRefresh,
   onStart,
   onStop,
+  onInstall,
   onClose,
 }: {
   status: X11Status | null;
-  busy: "start" | "stop" | null;
+  busy: "start" | "stop" | "install" | null;
   error: string;
   onRefresh: () => void;
   onStart: () => void;
   onStop: () => void;
+  onInstall: () => void;
   onClose: () => void;
 }) {
   const tone = stateTone(status);
@@ -99,7 +107,18 @@ export function X11StatusDialog({
               <IconPower size={13} /> {busy === "start" ? "正在开启…" : "开启 X 服务"}
             </button>
           )}
-          {!status?.canStart && !status?.canStop && (
+          {status?.canInstall && (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={onInstall}
+              disabled={busy !== null}
+            >
+              <IconDownload size={13} />{" "}
+              {busy === "install" ? "正在安装 XQuartz…" : "安装内置 XQuartz"}
+            </button>
+          )}
+          {!status?.canStart && !status?.canStop && !status?.canInstall && (
             <button type="button" className="btn" onClick={onClose}>
               关闭
             </button>
@@ -118,7 +137,9 @@ export function X11StatusDialog({
                 ? `${status.display} · ${status.endpoint || "本机显示"}`
                 : status.available
                   ? "尚未开启，可手动启动 X 服务"
-                  : "当前平台未检测到可用的 X 服务器"}
+                  : status.canInstall
+                    ? "缺少 XQuartz，可安装随包内置组件"
+                    : "当前平台未检测到可用的 X 服务器"}
           </span>
         </div>
         <span className="x11-hero-tag">{platformLabel(platform)}</span>
@@ -186,7 +207,9 @@ export function X11StatusDialog({
                 ? "随 X11 会话自动启停"
                 : status.managed
                   ? "手动开启，手动关闭"
-                  : "由桌面会话提供"
+                  : status.platform === "linux"
+                    ? "由桌面会话提供"
+                    : "复用本机已有 X 服务（不由 AcShell 启停）"
               : "—"}
           </dd>
         </div>
